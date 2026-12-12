@@ -173,7 +173,17 @@ pub struct ExecOpts<'a> {
 /// ShellExecuteEx: works with exes, documents, URLs, and "runas" elevation. Returns exit code if waited.
 pub fn exec(o: &ExecOpts) -> Result<Option<u32>> {
     let file = h(o.program);
-    let params = h(&o.args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" "));
+    // cmd.exe does its own command-line parsing and does not understand \" escapes: pass arguments
+    // that already contain quotes through verbatim (`ncmd exec cmd /c "echo hi > "C:\a b\f.txt""`).
+    let is_cmd = std::path::Path::new(o.program)
+        .file_stem()
+        .is_some_and(|s| s.eq_ignore_ascii_case("cmd"));
+    let params = h(&o
+        .args
+        .iter()
+        .map(|a| if is_cmd && a.contains('"') { a.clone() } else { quote_arg(a) })
+        .collect::<Vec<_>>()
+        .join(" "));
     let dir = o.cwd.map(h);
     let show = match o.show {
         Show::Normal => SW_SHOWNORMAL,

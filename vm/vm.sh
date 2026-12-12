@@ -8,6 +8,7 @@
 #   vm/vm.sh run  <ncmd args...>  run ncmd over SSH (no desktop: audio, registry, power, proc …)
 #   vm/vm.sh ui   <ncmd args...>  run ncmd in the logged-in desktop session (win, key, mouse, clip …)
 #   vm/vm.sh uie  <ncmd args...>  same, elevated
+#   vm/vm.sh test [filter]        deploy, then run the smoke test (vm/guest/smoke.ps1) in the desktop session
 #   vm/vm.sh shot [file.png]      screenshot of the VM display
 #   vm/vm.sh keys KEY_LEFTMETA+KEY_R …  press key combos on the VM's virtual keyboard
 #   vm/vm.sh type <text>          type ASCII text on the VM's virtual keyboard (works on any screen)
@@ -101,10 +102,10 @@ ui|uie)
     lim=; [[ $1 == uie ]] && lim=-Elevated
     shift
     b64=$(printf 'C:\\ncmd\\ncmd.exe %s' "$(cmdline "$@")" | base64 -w0)
-    vssh "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\ncmd\\ui.ps1 $lim -B64 $b64"
+    vssh "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\ncmd\\ui.ps1 $lim -Timeout ${NCMD_UI_TIMEOUT:-60} -B64 $b64"
     ;;
 uicmd)  # raw command line in the desktop session
-    shift; vssh "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\ncmd\\ui.ps1 -B64 $(printf '%s' "$*" | base64 -w0)" ;;
+    shift; vssh "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\ncmd\\ui.ps1 -Timeout ${NCMD_UI_TIMEOUT:-60} -B64 $(printf '%s' "$*" | base64 -w0)" ;;
 keys)   shift; for combo in "$@"; do virsh send-key "$DOM" --holdtime 60 ${combo//+/ } </dev/null >/dev/null; sleep 0.15; done ;;
 type)
     shift
@@ -122,6 +123,14 @@ for c in sys.argv[1]:
     elif c in shifted: print('KEY_LEFTSHIFT ' + plain[shifted[c]])
     else: sys.exit(f"vm.sh type: can't type {c!r}")
 PY
+    ;;
+test)
+    "$0" deploy >/dev/null
+    vssh "attrib -r C:\\ncmd\\smoke.ps1 2>nul" || true
+    # Windows PowerShell 5.1 reads BOM-less scripts as ANSI: prepend a UTF-8 BOM
+    { printf '\xEF\xBB\xBF'; cat "$ROOT/vm/guest/smoke.ps1"; } > "$ROOT/target/vm/smoke.ps1"
+    scp "${SSHOPTS[@]}" -q "$ROOT/target/vm/smoke.ps1" "$(target):C:/ncmd/smoke.ps1"
+    NCMD_UI_TIMEOUT=600 "$0" uicmd "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\ncmd\\smoke.ps1${2:+ -Only $2}"
     ;;
 shot)
     f=${2:-$ROOT/target/vm/screen.png}; mkdir -p "$(dirname "$f")"

@@ -111,8 +111,11 @@ pub fn speak(text: &str, rate: i32, volume: u16, xml: bool) -> Result<()> {
 #[derive(Copy, Clone, clap::ValueEnum)]
 pub enum Icon {
     None,
+    #[value(alias = "information", alias = "asterisk")]
     Info,
+    #[value(alias = "warn", alias = "exclamation")]
     Warning,
+    #[value(alias = "hand", alias = "critical", alias = "stop")]
     Error,
     Question,
 }
@@ -120,10 +123,15 @@ pub enum Icon {
 #[derive(Copy, Clone, clap::ValueEnum)]
 pub enum Buttons {
     Ok,
+    #[value(alias = "okcancel")]
     OkCancel,
+    #[value(alias = "yesno")]
     YesNo,
+    #[value(alias = "yesnocancel")]
     YesNoCancel,
+    #[value(alias = "retrycancel")]
     RetryCancel,
+    #[value(alias = "abortretryignore")]
     AbortRetryIgnore,
 }
 
@@ -213,9 +221,13 @@ pub fn notify(title: &str, text: &str, icon: Icon, timeout_ms: u64) -> Result<()
 
 #[derive(Copy, Clone, clap::ValueEnum)]
 pub enum SysSound {
+    #[value(alias = "beep")]
     Default,
+    #[value(alias = "asterisk", alias = "information")]
     Info,
+    #[value(alias = "exclamation", alias = "warn")]
     Warning,
+    #[value(alias = "hand", alias = "critical", alias = "stop")]
     Error,
     Question,
 }

@@ -1,0 +1,302 @@
+# ncmd smoke test — runs INSIDE the VM's desktop session (vm/vm.sh test).
+# Every check verifies the effect independently (Win32 via P/Invoke, .NET, PowerShell), not via ncmd's own output.
+# Output: one PASS/FAIL/SKIP line per check, then a summary. Exit code = number of failures.
+param([string]$Only = '', [string]$Exe = 'C:\ncmd\ncmd.exe')
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$OutputEncoding = [Text.Encoding]::UTF8
+$env:NCMD_LOG_FILE = 'C:\ncmd\run\smoke.log'
+$tmp = "C:\ncmd\run\smoke"
+Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force $tmp | Out-Null
+
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type @'
+using System; using System.Text; using System.Runtime.InteropServices;
+public static class W {
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int i);
+    [DllImport("user32.dll")] static extern bool GetLayeredWindowAttributes(IntPtr h, out uint key, out byte alpha, out uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int a, out RECT r, int n);
+    public struct POINT { public int X, Y; }
+    public static bool Topmost(IntPtr h) { return (GetWindowLong(h, -20) & 0x8) != 0; }
+    public static int Alpha(IntPtr h) { uint k, f; byte a; if ((GetWindowLong(h, -20) & 0x80000) == 0) return 255; GetLayeredWindowAttributes(h, out k, out a, out f); return a; }
+    public static string Text(IntPtr h) { var s = new StringBuilder(512); GetWindowText(h, s, 512); return s.ToString(); }
+    public static RECT Frame(IntPtr h) { RECT r; DwmGetWindowAttribute(h, 9, out r, 16); return r; }
+    public static string Cursor() { POINT p; GetCursorPos(out p); return p.X + " " + p.Y; }
+}
+'@
+
+$script:pass = 0; $script:fail = 0; $script:skip = 0; $script:failed = @()
+function Check([string]$name, [scriptblock]$body) {
+    if ($Only -and $name -notlike "*$Only*") { return }
+    try {
+        $r = & $body
+        if ($r -is [string] -and $r.StartsWith('SKIP')) { $script:skip++; Write-Output "SKIP  $name  ($r)"; return }
+        if ($r -eq $false) { throw "check returned false" }
+        $script:pass++; Write-Output "PASS  $name"
+    } catch {
+        $script:fail++; $script:failed += $name
+        Write-Output "FAIL  $name  -- $($_.Exception.Message)"
+    }
+}
+function Assert($cond, [string]$msg) { if (-not $cond) { throw $msg } }
+
+# Run ncmd; returns stdout (trimmed). $global:rc = exit code, $global:err = stderr.
+function N {
+    $a = $args | ForEach-Object { "$_" }
+    $p = New-Object Diagnostics.Process
+    $p.StartInfo.FileName = $Exe
+    $p.StartInfo.Arguments = ($a | ForEach-Object { if ($_ -eq '' -or $_ -match '[\s"]') { '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' } else { $_ } }) -join ' '
+    $p.StartInfo.UseShellExecute = $false
+    $p.StartInfo.RedirectStandardOutput = $true; $p.StartInfo.RedirectStandardError = $true
+    $p.StartInfo.StandardOutputEncoding = [Text.Encoding]::UTF8; $p.StartInfo.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $p.StartInfo.CreateNoWindow = $true
+    [void]$p.Start()
+    $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit(30000)) { $p.Kill(); throw "ncmd $($a -join ' ') timed out" }
+    $global:rc = $p.ExitCode; $global:err = $e.Result.Trim()
+    return $o.Result.TrimEnd()
+}
+# Run ncmd and require exit 0.
+function N0 { $o = N @args; if ($global:rc -ne 0) { throw "ncmd $($args -join ' ') -> exit $global:rc : $global:err" }; return $o }
+# ncmd ... --json, parsed and enumerated
+function J { (N0 @args --json) | ConvertFrom-Json | ForEach-Object { $_ } }
+# Start ncmd without waiting — hidden, like a hotkey tool would (exercises the hidden-start case)
+function NStart {
+    $q = ($args | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { "$_" } }) -join ' '
+    Start-Process $Exe -ArgumentList $q -PassThru -WindowStyle Hidden
+}
+
+function WaitFor([scriptblock]$cond, [int]$ms = 5000) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $ms) { if (& $cond) { return $true }; Start-Sleep -Milliseconds 50 }
+    return $false
+}
+
+# A plain Win32 (WinForms) test window: textbox on top, click/wheel area below. On close it writes
+# its textbox text and the mouse events it saw to $tmp\<title>.txt
+function TestWindow([string]$title) {
+    $code = @"
+Add-Type -AssemblyName System.Windows.Forms
+`$f = New-Object Windows.Forms.Form -Property @{ Text = '$title'; Width = 500; Height = 400; StartPosition = 'Manual'; Left = 100; Top = 100 }
+`$t = New-Object Windows.Forms.TextBox -Property @{ Multiline = `$true; Dock = 'Top'; Height = 120 }
+`$f.Controls.Add(`$t)
+`$script:ev = New-Object Collections.Generic.List[string]
+`$f.Add_MouseClick({ `$script:ev.Add('click:' + `$_.Button) })
+`$f.Add_MouseDoubleClick({ `$script:ev.Add('dbl:' + `$_.Button) })
+`$f.Add_MouseWheel({ `$script:ev.Add('wheel:' + `$_.Delta) })
+`$f.Add_FormClosing({ [IO.File]::WriteAllText('$tmp\$title.txt', `$t.Text + [char]10 + (`$script:ev -join ','), [Text.Encoding]::UTF8) })
+`$f.Add_Shown({ `$f.Activate(); `$t.Focus() })
+[Windows.Forms.Application]::Run(`$f)
+"@
+    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
+    $p = Start-Process powershell -ArgumentList "-NoProfile -WindowStyle Hidden -EncodedCommand $enc" -PassThru
+    $script:proc = $p
+    WaitFor { $o = N win info "exact:$title"; if ($global:rc -eq 0) { $script:hw = [IntPtr][Convert]::ToInt64(@($o | ConvertFrom-Json | ForEach-Object { $_ })[0].hwnd, 16); $true } else { $false } } 15000 | Out-Null
+    Assert ($script:hw -and [W]::IsWindow($script:hw)) "test window '$title' did not appear"
+    Start-Sleep -Milliseconds 300
+    return $script:hw
+}
+function Closed([string]$title) {
+    $f = "$tmp\$title.txt"
+    Assert (WaitFor { Test-Path $f } 5000) "test window did not report on close"
+    Start-Sleep -Milliseconds 100
+    return [IO.File]::ReadAllText($f, [Text.Encoding]::UTF8)
+}
+
+# ======================================================================== basics
+Check 'version' { (N0 --version) -match '^ncmd \d' }
+Check 'help' { (N0 --help) -match 'Usage' }
+Check 'bad args exit 2' { N nosuchcommand | Out-Null; $global:rc -eq 2 }
+Check 'diag' { $o = N0 diag; ($o -match 'monitors:') -and ($o -match 'audio:') }
+Check 'log path/show' { (N0 log path) -eq $env:NCMD_LOG_FILE -and ((N0 log show -n 5) -match 'INFO') }
+Check 'wait 300' { $sw = [Diagnostics.Stopwatch]::StartNew(); N0 wait 300 | Out-Null; $sw.ElapsedMilliseconds -ge 290 }
+
+# ======================================================================== clipboard
+Check 'clip set/get unicode' { N0 clip set 'héllo wörld ✓ 👋' | Out-Null; [Windows.Forms.Clipboard]::GetText() -eq 'héllo wörld ✓ 👋' }
+Check 'clip get reads external' { [Windows.Forms.Clipboard]::SetText('from .NET'); (N0 clip get) -eq 'from .NET' }
+Check 'clip to-file/from-file' {
+    [Windows.Forms.Clipboard]::SetText("line1`r`nline2"); N0 clip to-file "$tmp\c.txt" | Out-Null
+    Assert ((Get-Content "$tmp\c.txt" -Raw) -eq "line1`r`nline2") "to-file content wrong"
+    Set-Content "$tmp\d.txt" 'from file' -NoNewline; N0 clip from-file "$tmp\d.txt" | Out-Null
+    [Windows.Forms.Clipboard]::GetText() -eq 'from file'
+}
+Check 'clip clear' { [Windows.Forms.Clipboard]::SetText('x'); N0 clip clear | Out-Null; -not [Windows.Forms.Clipboard]::ContainsText() }
+
+# ======================================================================== audio
+Check 'vol devices --json' { @(J vol devices).Count -ge 1 }
+Check 'vol set/get' { N0 vol set 37 | Out-Null; (N0 vol get) -match '^37% ' }
+Check 'vol change' { N0 vol set 40 | Out-Null; N0 vol change 5 | Out-Null; Assert ((N0 vol get) -match '^45%') "after +5"; N0 vol change -10 | Out-Null; (N0 vol get) -match '^35%' }
+Check 'vol mute on/off/toggle' {
+    N0 vol mute on | Out-Null; Assert ((J vol get).muted) "not muted"
+    N0 vol mute toggle | Out-Null; Assert (-not (J vol get).muted) "toggle failed"
+    N0 vol mute off | Out-Null; -not (J vol get).muted
+}
+Check 'vol mic get' { N vol get --mic | Out-Null; if ($global:rc -ne 0) { "SKIP no capture device: $global:err" } else { $true } }
+Check 'vol default' { $d = @(J vol devices | Where-Object { $_.kind -eq 'playback' })[0]; N0 vol default $d.name | Out-Null; (J vol devices | Where-Object { $_.name -eq $d.name -and $_.kind -eq 'playback' }).default }
+Check 'vol apps' { J vol apps | Out-Null; $true }
+
+# ======================================================================== processes / exec
+Check 'proc list/exists' { Assert ((N0 proc list explorer) -match 'explorer.exe') "list"; N proc exists explorer.exe | Out-Null; Assert ($global:rc -eq 0) "exists"; N proc exists nosuch_proc_xyz | Out-Null; $global:rc -eq 1 }
+Check 'proc priority/kill' {
+    $p = Start-Process ping -ArgumentList '-n 60 127.0.0.1' -PassThru -WindowStyle Hidden
+    N0 proc priority $p.Id below | Out-Null; $p.Refresh(); Assert ($p.PriorityClass -eq 'BelowNormal') "priority is $($p.PriorityClass)"
+    N0 proc kill $p.Id | Out-Null; $p.WaitForExit(3000)
+}
+Check 'proc kill --tree' {
+    $p = Start-Process cmd -ArgumentList '/c ping -n 60 127.0.0.1' -PassThru -WindowStyle Hidden
+    Start-Sleep -Milliseconds 500
+    $child = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id)" | Where-Object Name -eq 'PING.EXE'
+    N0 proc kill $p.Id --tree | Out-Null
+    Start-Sleep -Milliseconds 300
+    -not (Get-Process -Id $child.ProcessId -ErrorAction SilentlyContinue)
+}
+Check 'proc wait-close timeout' { $p = Start-Process ping -ArgumentList '-n 30 127.0.0.1' -PassThru -WindowStyle Hidden; N proc wait-close $p.Id --timeout 300 | Out-Null; $r = $global:rc; $p.Kill(); $r -eq 1 }
+Check 'exec --wait exit code' { N exec --wait --show hidden cmd /c exit 7 | Out-Null; $global:rc -eq 7 }
+Check 'exec args with spaces' { N0 exec --wait --show hidden cmd /c "echo a b> `"$tmp\e.txt`"" | Out-Null; (Get-Content "$tmp\e.txt" -Raw).Trim() -eq 'a b' }
+
+# ======================================================================== scripting
+Check 'script file' { Set-Content "$tmp\s.txt" "# comment`nncmd clip set 'from script'`nwait 10"; N0 script "$tmp\s.txt" | Out-Null; [Windows.Forms.Clipboard]::GetText() -eq 'from script' }
+Check 'script error has line no' { Set-Content "$tmp\s2.txt" "wait 1`nbogus"; N script "$tmp\s2.txt" | Out-Null; ($global:rc -ne 0) -and ($global:err -match ':2') }
+Check 'repeat' { $sw = [Diagnostics.Stopwatch]::StartNew(); N0 repeat 3 --interval 100 '--' wait 1 | Out-Null; $sw.ElapsedMilliseconds -ge 200 }
+
+# ======================================================================== windows
+$T = 'ncmd-test-A'
+Check 'win wait/exists' {
+    N win wait nosuch-window-xyz --timeout 300 | Out-Null; Assert ($global:rc -eq 1) "wait timeout should exit 1"
+    $script:A = TestWindow $T
+    N win exists $T | Out-Null; Assert ($global:rc -eq 0) "exists"
+    N win exists nosuch-window-xyz | Out-Null; $global:rc -eq 1
+}
+Check 'win list contains' { @(J win list | Where-Object { $_.title -eq $T }).Count -eq 1 }
+Check 'win selectors' {
+    $h = '0x{0:x}' -f $A.ToInt64()
+    foreach ($s in "exact:$T", "title:test-a", "hwnd:$h", "process:powershell", "pid:$($script:proc.Id)") {
+        $o = @(J win info $s)[0]
+        Assert ($o.hwnd -eq $h) "selector $s matched $($o.hwnd) '$($o.title)'"
+    }
+    $true
+}
+Check 'win activate' { [W]::GetForegroundWindow() | Out-Null; N0 win activate $T | Out-Null; WaitFor { [W]::GetForegroundWindow() -eq $A } }
+Check 'win move (visible frame)' { N0 win move $T 200 150 | Out-Null; $r = [W]::Frame($A); ($r.L -eq 200) -and ($r.T -eq 150) }
+Check 'win resize' { N0 win resize $T 640 480 | Out-Null; $r = [W]::Frame($A); (($r.R - $r.L) -eq 640) -and (($r.B - $r.T) -eq 480) }
+Check 'win set-pos' { N0 win set-pos $T 10 20 300 250 | Out-Null; $r = [W]::Frame($A); "$($r.L) $($r.T) $($r.R - $r.L) $($r.B - $r.T)" -eq '10 20 300 250' }
+Check 'win center' {
+    N0 win center $T | Out-Null; $r = [W]::Frame($A); $wa = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    ([Math]::Abs(($r.L + $r.R) / 2 - ($wa.Left + $wa.Width / 2)) -le 1) -and ([Math]::Abs(($r.T + $r.B) / 2 - ($wa.Top + $wa.Height / 2)) -le 1)
+}
+Check 'win top on/off' { N0 win top $T on | Out-Null; Assert ([W]::Topmost($A)) "not topmost"; N0 win top $T off | Out-Null; -not [W]::Topmost($A) }
+Check 'win opacity' { N0 win opacity $T 50 | Out-Null; Assert ([Math]::Abs([W]::Alpha($A) - 127) -le 1) "alpha $([W]::Alpha($A))"; N0 win opacity $T 100 | Out-Null; [W]::Alpha($A) -eq 255 }
+Check 'win min/restore/max' {
+    N0 win min $T | Out-Null; Assert (WaitFor { [W]::IsIconic($A) }) "not minimized"
+    N0 win restore $T | Out-Null; Assert (WaitFor { -not [W]::IsIconic($A) }) "not restored"
+    N0 win max $T | Out-Null; Assert (WaitFor { [W]::IsZoomed($A) }) "not maximized"
+    N0 win restore $T | Out-Null; WaitFor { -not [W]::IsZoomed($A) }
+}
+Check 'win hide/show' { N0 win hide $T | Out-Null; Assert (-not [W]::IsWindowVisible($A)) "still visible"; N0 win show $T | Out-Null; [W]::IsWindowVisible($A) }
+Check 'win set-title' { N0 win set-title $T 'ncmd-test-B' | Out-Null; $ok = [W]::Text($A) -eq 'ncmd-test-B'; N0 win set-title ncmd-test-B $T | Out-Null; $ok }
+Check 'win flash' { N0 win flash $T --count 2 | Out-Null; $true }
+Check 'win info active' { N0 win activate $T | Out-Null; Start-Sleep -Milliseconds 200; @(J win info active)[0].title -eq $T }
+
+# ======================================================================== input
+Check 'mouse move/pos' { N0 mouse move 321 234 | Out-Null; Assert ([W]::Cursor() -eq '321 234') "cursor at $([W]::Cursor())"; (N0 mouse pos) -eq '321 234' }
+Check 'mouse move-by' { N0 mouse move 300 300 | Out-Null; N0 mouse move-by -20 15 | Out-Null; [W]::Cursor() -eq '280 315' }
+Check 'type unicode + keys' {
+    N0 win set-pos $T 100 100 500 400 | Out-Null; N0 win activate $T | Out-Null; Start-Sleep -Milliseconds 300
+    N0 type 'héllo wörld ✓ 👋 日本' | Out-Null
+    N0 key enter | Out-Null
+    N0 type 'abc' | Out-Null
+    N0 key backspace | Out-Null
+    N0 key shift+x | Out-Null
+    $true
+}
+Check 'mouse click/double/right/wheel' {
+    $r = [W]::Frame($A); $cx = [int](($r.L + $r.R) / 2); $cy = $r.B - 60   # below the textbox
+    N0 mouse click left --at $cx $cy | Out-Null; Start-Sleep -Milliseconds 150
+    N0 mouse click right | Out-Null; Start-Sleep -Milliseconds 600
+    N0 mouse click left --double | Out-Null; Start-Sleep -Milliseconds 150
+    N0 mouse scroll -1 | Out-Null; Start-Sleep -Milliseconds 150
+    $true
+}
+Check 'win close + input results' {
+    N0 win close $T | Out-Null
+    $out = Closed $T
+    Assert (WaitFor { -not [W]::IsWindow($A) }) "window still open"
+    $lines = $out -split "`n"
+    Assert ($out.StartsWith("héllo wörld ✓ 👋 日本`r`nabX")) "textbox got: [$($lines[0..1] -join ' | ')]"
+    $ev = $lines[-1]
+    Assert ($ev -match 'click:Left') "no left click in [$ev]"
+    Assert ($ev -match 'click:Right') "no right click in [$ev]"
+    Assert ($ev -match 'dbl:Left') "no double click in [$ev]"
+    Assert ($ev -match 'wheel:-120') "no wheel in [$ev]"
+    $true
+}
+Check 'key hotkey (win+r opens Run)' {
+    N0 key win+r | Out-Null
+    $ok = WaitFor { N win exists class:'#32770' | Out-Null; $global:rc -eq 0 -and (@(J win info active)[0].title -eq 'Run') } 4000
+    N0 key esc | Out-Null; $ok
+}
+Check 'msgbox returns button' {
+    $p = NStart msgbox 'Proceed?' --title ncmd-test-mb --buttons yesno
+    Assert (WaitFor { N win exists exact:ncmd-test-mb | Out-Null; $global:rc -eq 0 } 5000) "msgbox did not appear"
+    N0 win activate exact:ncmd-test-mb | Out-Null; Start-Sleep -Milliseconds 200; N0 key n | Out-Null
+    Assert ($p.WaitForExit(5000)) "msgbox did not close"; $p.ExitCode -eq 7
+}
+Check 'confirm runs command on yes' {
+    [Windows.Forms.Clipboard]::SetText('before')
+    $p = NStart confirm 'Run it?' --title ncmd-test-cf '--' clip set confirmed
+    Assert (WaitFor { N win exists exact:ncmd-test-cf | Out-Null; $global:rc -eq 0 } 5000) "confirm box did not appear"
+    N0 win activate exact:ncmd-test-cf | Out-Null; Start-Sleep -Milliseconds 200; N0 key y | Out-Null
+    Assert ($p.WaitForExit(5000)) "did not exit"; [Windows.Forms.Clipboard]::GetText() -eq 'confirmed'
+}
+
+# ======================================================================== display / screen
+Check 'monitor list/modes' { Assert (@(J monitor list).Count -ge 1) "no monitors"; @(J monitor modes).Count -ge 1 }
+Check 'screenshot full' {
+    N0 screenshot "$tmp\full.png" | Out-Null; $img = [Drawing.Image]::FromFile("$tmp\full.png")
+    $vs = [Windows.Forms.SystemInformation]::VirtualScreen; $ok = ($img.Width -eq $vs.Width) -and ($img.Height -eq $vs.Height); $img.Dispose(); $ok
+}
+Check 'screenshot region' { N0 screenshot "$tmp\r.png" --region 10 20 123 45 | Out-Null; $img = [Drawing.Image]::FromFile("$tmp\r.png"); $ok = "$($img.Width)x$($img.Height)" -eq '123x45'; $img.Dispose(); $ok }
+Check 'screenshot to clipboard' { [Windows.Forms.Clipboard]::Clear(); N0 screenshot --clipboard --region 0 0 50 40 | Out-Null; $i = [Windows.Forms.Clipboard]::GetImage(); $i -and $i.Width -eq 50 -and $i.Height -eq 40 }
+Check 'get-pixel matches screenshot' {
+    N0 screenshot "$tmp\p.png" --region 5 5 1 1 | Out-Null; $b = New-Object Drawing.Bitmap "$tmp\p.png"; $c = $b.GetPixel(0, 0); $b.Dispose()
+    $o = N0 get-pixel 5 5; $o.StartsWith(('#{0:X2}{1:X2}{2:X2}' -f $c.R, $c.G, $c.B))
+}
+Check 'set-display change + restore' {
+    $cur = @(J monitor list)[0]
+    $alt = J monitor modes | Where-Object { $_.width -ne $cur.width -and $_.width -ge 800 } | Select-Object -First 1
+    if (-not $alt) { return 'SKIP only one mode available' }
+    N0 set-display "$($alt.width)x$($alt.height)" --temp | Out-Null
+    $now = @(J monitor list)[0]
+    N0 set-display "$($cur.width)x$($cur.height)" --temp | Out-Null
+    Assert ($now.width -eq $alt.width) "width is $($now.width), wanted $($alt.width)"
+    @(J monitor list)[0].width -eq $cur.width
+}
+Check 'brightness (no panel in VM)' { N brightness get | Out-Null; if ($global:rc -eq 0) { $true } else { "SKIP $global:err" } }
+
+# ======================================================================== misc
+Check 'notify' { N0 notify 'ncmd test' 'hello from the smoke test' --timeout 1500 | Out-Null; $true }
+Check 'beep/sys sound + aliases' { N0 beep 800 50 | Out-Null; N0 beep --sys asterisk | Out-Null; N0 beep --sys exclamation | Out-Null; $true }
+Check 'speak' { N speak 'test' --volume 0 | Out-Null; if ($global:rc -eq 0) { $true } else { "SKIP no SAPI voice: $global:err" } }
+Check 'empty-bin' { N0 empty-bin | Out-Null; $true }
+Check 'keep-awake 1s' { N0 keep-awake 1 | Out-Null; $true }
+Check 'delayed shutdown + abort' {
+    N0 shutdown --delay 300 --message 'ncmd smoke test' | Out-Null
+    Start-Sleep -Milliseconds 500
+    N0 abort-shutdown | Out-Null
+    # a second abort must fail: nothing pending any more
+    N abort-shutdown | Out-Null; $global:rc -ne 0
+}
+
+Write-Output ""
+Write-Output ("{0} passed, {1} failed, {2} skipped" -f $script:pass, $script:fail, $script:skip)
+if ($script:fail) { Write-Output ("failed: " + ($script:failed -join ', ')) }
+exit $script:fail

@@ -138,7 +138,7 @@ pub fn resolve(sel: &Sel, hidden: bool) -> Result<Vec<HWND>> {
         Sel::Process(_) => process::name_map(),
         _ => Default::default(),
     };
-    let v: Vec<HWND> = all_toplevel()
+    let mut v: Vec<HWND> = all_toplevel()
         .into_iter()
         .filter(|&w| match sel {
             Sel::Class(_) => hidden || unsafe { IsWindowVisible(w).as_bool() },
@@ -159,6 +159,9 @@ pub fn resolve(sel: &Sel, hidden: bool) -> Result<Vec<HWND>> {
             _ => false,
         })
         .collect();
+    // With hidden windows included, still prefer real visible windows over helper windows
+    // ("Default IME", ".NET-BroadcastEventWindow" …) that every GUI process owns. Stable sort keeps Z-order.
+    v.sort_by_key(|&w| !unsafe { IsWindowVisible(w).as_bool() });
     debug!("win: {sel:?} (hidden={hidden}) matched {} window(s)", v.len());
     for &w in v.iter().take(5) {
         debug!("win:   hwnd=0x{:x} pid={} class='{}' title='{}'", w.0 as usize, pid(w), class(w), title(w));
