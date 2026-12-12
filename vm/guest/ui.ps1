@@ -41,7 +41,11 @@ try {
         }
         Start-Sleep -Milliseconds 30
     }
-    $code = [int]((Get-Content "$dir\code.txt" -Raw).Trim())
+    # antivirus may hold a freshly written file for a moment
+    $code = $null
+    for ($i = 0; $i -lt 50 -and $null -eq $code; $i++) {
+        try { $code = [int]([IO.File]::ReadAllText("$dir\code.txt").Trim()) } catch { Start-Sleep -Milliseconds 50 }
+    }
     # Shared read: a program the command launched (start "" app.exe) may have inherited these handles.
     function Relay([string]$path, $to) {
         $f = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite, Delete')

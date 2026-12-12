@@ -26,7 +26,10 @@ With [Scoop](https://scoop.sh):
 scoop bucket add ncmd https://github.com/Trlydev/ncmd
 scoop install ncmd          # or, for use over SSH (system PATH):  scoop install -g ncmd   (as admin)
 ```
-Or download `ncmd.exe` from the releases and let it install itself:
+Or download `ncmd.exe` from the releases and let it install itself. ncmd isn't code-signed yet,
+so **double-clicking** a browser-downloaded copy shows "Windows protected your PC" (click
+*More info → Run anyway*). Running it from a terminal doesn't, and neither does Scoop. To clear
+the flag once: `Unblock-File .\ncmd.exe`.
 ```
 ncmd install        # copies ncmd, adds it to PATH, starts the desktop agent at logon
 ncmd uninstall      # removes all of that again
