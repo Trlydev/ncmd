@@ -129,17 +129,47 @@ fn agent_command(exe: &Path) -> String {
     format!(r#""{sysroot}\System32\conhost.exe" --headless "{}" agent run"#, exe.display())
 }
 
-pub fn install(system: bool, no_agent: bool) -> Result<()> {
-    let t = std::time::Instant::now();
-    let s = scope(system)?;
+/// Installed by a package manager (Scoop, winget)? Then it owns the exe and PATH; we only add the agent.
+pub fn package_manager(exe: &Path) -> Option<&'static str> {
+    let p = exe.display().to_string().to_lowercase();
+    if p.contains(r"\scoop\") {
+        Some("Scoop")
+    } else if p.contains(r"\winget\") {
+        Some("winget")
+    } else {
+        None
+    }
+}
+
+/// Scoop keeps each version in `apps\ncmd\<version>` and points `apps\ncmd\current` at the active
+/// one; the logon entry must use `current` or it breaks on the next `scoop update`.
+fn stable_path(exe: &Path) -> PathBuf {
+    if package_manager(exe) == Some("Scoop")
+        && let Some(app) = exe.parent().and_then(Path::parent)
+    {
+        let cur = app.join("current").join(exe.file_name().unwrap_or_default());
+        if cur.is_file() {
+            return cur;
+        }
+    }
+    exe.to_path_buf()
+}
+
+pub fn install(system: bool, no_agent: bool, agent_only: bool) -> Result<()> {
     let src = std::env::current_exe()?;
+    if let Some(pm) = package_manager(&src).filter(|_| !agent_only) {
+        println!("installed   by {pm} ({}) — setting up the agent only", src.display());
+        return setup_agent(system, &stable_path(&src));
+    }
+    if agent_only {
+        return setup_agent(system, &stable_path(&src));
+    }
+    let s = scope(system)?;
     let dst = s.dir.join("ncmd.exe");
     std::fs::create_dir_all(&s.dir).with_context(|| format!("create {}", s.dir.display()))?;
-
-    // An agent may be running from the installed copy: a locked exe is moved aside below, and the
-    // agent is asked to restart from the new copy afterwards (works over SSH, too).
     if !same_file(&src, &dst) {
         if dst.exists() {
+            // normally unlocked (the agent runs from its own copy); older versions ran from here
             let old = s.dir.join("ncmd.old.exe");
             if std::fs::remove_file(&old).is_err() && old.exists() {
                 let _ = std::fs::rename(&old, std::env::temp_dir().join(format!("ncmd-old-{}.exe", std::process::id())));
@@ -151,44 +181,73 @@ pub fn install(system: bool, no_agent: bool) -> Result<()> {
         std::fs::copy(&src, &dst).with_context(|| format!("copy to {}", dst.display()))?;
     }
     println!("installed   {}", dst.display());
-    debug!("install: copied after {} ms", t.elapsed().as_millis());
-
     if edit_path(&s, &s.dir, true)? {
         println!("PATH        added {} ({} PATH)", s.dir.display(), if system { "system" } else { "user" });
     } else {
         println!("PATH        already contains {}", s.dir.display());
     }
-
-    debug!("install: PATH done after {} ms", t.elapsed().as_millis());
-    let run = open_key(s.root, RUN_KEY, true)?;
     if no_agent {
-        unsafe {
-            let _ = RegDeleteValueW(run, &h(RUN_VALUE));
-        }
+        remove_agent_entry(system);
         println!("agent       not installed (--no-agent)");
     } else {
-        set_str(run, RUN_VALUE, &agent_command(&dst), REG_SZ)?;
-        if crate::agent::restart_from(&dst) {
-            println!("agent       restarted with the new version");
-        } else if crate::agent::has_desktop() {
-            crate::agent::spawn_detached(&dst)?;
-            println!("agent       started, and starts at every logon (lets ncmd work over SSH)");
-        } else {
-            println!("agent       starting in your desktop session…");
-            match crate::agent::start_in_desktop(&dst) {
-                Ok(sess) => println!("agent       started in your desktop session ({sess}), and starts at every logon"),
-                Err(e) => println!("agent       starts at next logon ({e:#})"),
-            }
-        }
-    }
-    unsafe {
-        let _ = RegCloseKey(run);
+        setup_agent(system, &dst)?;
     }
     if !system {
         println!("\nnote        SSH sessions only see the system PATH; for `ncmd` over SSH run");
         println!("            `ncmd install` from an elevated terminal (or over SSH as an admin).");
     }
     println!("\nOpen a new terminal and type `ncmd` to get started.");
+    Ok(())
+}
+
+/// Start the agent at logon (Run key of the scope) and now.
+fn setup_agent(system: bool, exe: &Path) -> Result<()> {
+    let root = if system { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
+    let run = open_key(root, RUN_KEY, true)?;
+    let r = set_str(run, RUN_VALUE, &agent_command(exe), REG_SZ);
+    unsafe {
+        let _ = RegCloseKey(run);
+    }
+    r?;
+    if crate::agent::restart_from(exe) {
+        println!("agent       restarted with the new version");
+    } else if crate::agent::has_desktop() {
+        crate::agent::spawn_detached(exe)?;
+        println!("agent       started, and starts at every logon (lets ncmd work over SSH)");
+    } else {
+        println!("agent       starting in your desktop session…");
+        match crate::agent::start_in_desktop(exe) {
+            Ok(sess) => println!("agent       started in your desktop session ({sess}), and starts at every logon"),
+            Err(e) => println!("agent       starts at next logon ({e:#})"),
+        }
+    }
+    Ok(())
+}
+
+/// The agent's private copy (%LOCALAPPDATA%\ncmd\agent); best effort.
+fn remove_agent_copy() {
+    if let Some(d) = std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("ncmd").join("agent")) {
+        let _ = remove_dir(&d);
+    }
+}
+
+/// Remove the logon entry; true if one was removed. HKLM needs elevation (silently skipped).
+fn remove_agent_entry(system: bool) -> bool {
+    let root = if system { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
+    let Ok(run) = open_key(root, RUN_KEY, true) else { return false };
+    let r = unsafe { RegDeleteValueW(run, &h(RUN_VALUE)) };
+    unsafe {
+        let _ = RegCloseKey(run);
+    }
+    r.is_ok()
+}
+
+/// `ncmd uninstall --agent-only` (Scoop's pre_uninstall): stop the agent, drop its logon entries.
+pub fn uninstall_agent() -> Result<()> {
+    let _ = crate::agent::stop_quiet();
+    remove_agent_copy();
+    let removed = remove_agent_entry(false) | remove_agent_entry(true);
+    println!("agent       {}", if removed { "stopped and removed from logon" } else { "stopped" });
     Ok(())
 }
 
@@ -202,6 +261,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// Remove every install found (per-user and all-users). The all-users one needs elevation.
 pub fn uninstall() -> Result<()> {
     let _ = crate::agent::stop_quiet();
+    remove_agent_copy();
     let mut found = false;
     for system in [false, true] {
         let s = scope(system)?;

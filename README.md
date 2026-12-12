@@ -21,6 +21,12 @@ day-to-day commands and fixes the ones that stopped working well on modern Windo
 | `sendkeypress` limited / layout-dependent | Named keys, media keys, F1–F24, and `type` sends any Unicode (emoji, CJK) |
 
 ## Install
+With [Scoop](https://scoop.sh):
+```
+scoop bucket add ncmd https://github.com/trlyd3v/ncmd
+scoop install ncmd          # or, for use over SSH (system PATH):  scoop install -g ncmd   (as admin)
+```
+Or download `ncmd.exe` from the releases and let it install itself:
 ```
 ncmd install        # copies ncmd, adds it to PATH, starts the desktop agent at logon
 ncmd uninstall      # removes all of that again
@@ -148,6 +154,10 @@ Bad arguments are logged as errors, so typos from hotkey tools (AutoHotkey, etc.
 * DDC/CI brightness needs DDC/CI enabled in the monitor's OSD; some monitors are slow (~100 ms per call).
 * `vol default` and `vol app` use undocumented-but-stable Windows APIs (same as EarTrumpet, SoundSwitch, NirCmd).
 * `vol app …` only sees apps that have opened an audio stream.
+
+## Releasing
+Bump `version` in Cargo.toml, commit, then `git tag v<version> && git push --tags`. The release
+workflow builds `ncmd.exe`, attaches it to a GitHub release and updates `bucket/ncmd.json` (Scoop).
 
 ## Building
 On Windows (MSVC or GNU toolchain):

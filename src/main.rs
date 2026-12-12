@@ -64,11 +64,18 @@ enum Cmd {
         #[arg(long)]
         user: bool,
         /// Don't install the agent (ncmd then only works in desktop sessions)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "agent_only")]
         no_agent: bool,
+        /// Only set up the agent (ncmd is already on PATH, e.g. via Scoop / winget — detected automatically)
+        #[arg(long)]
+        agent_only: bool,
     },
     /// Remove what `ncmd install` set up (every install found; all-users needs an elevated terminal)
-    Uninstall,
+    Uninstall {
+        /// Only stop and unregister the agent (used by Scoop on uninstall)
+        #[arg(long)]
+        agent_only: bool,
+    },
     /// The desktop agent that runs commands for SSH sessions: status / stop
     #[command(subcommand)]
     Agent(AgentCmd),
@@ -739,10 +746,11 @@ fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
         return agent::relay(args);
     }
     match cmd {
-        Cmd::Install { system, user, no_agent } => {
-            install::install(system || (!user && util::is_elevated()), no_agent)?
+        Cmd::Install { system, user, no_agent, agent_only } => {
+            install::install(system || (!user && util::is_elevated()), no_agent, agent_only)?
         }
-        Cmd::Uninstall => install::uninstall()?,
+        Cmd::Uninstall { agent_only: true } => install::uninstall_agent()?,
+        Cmd::Uninstall { agent_only: false } => install::uninstall()?,
         Cmd::Agent(a) => match a {
             AgentCmd::Run => agent::serve()?,
             AgentCmd::Status => println!("{}", agent::status()?),

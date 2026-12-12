@@ -1,0 +1,43 @@
+# Push a tag like v0.3.0 (matching Cargo.toml's version) to publish a release:
+# builds ncmd.exe, attaches it to a GitHub release, and updates the Scoop manifest (bucket/ncmd.json).
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Tag must match Cargo.toml version
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != Cargo.toml version $v"; exit 1; }
+      - name: Toolchain
+        run: |
+          sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
+      - name: Build
+        run: cargo build --release --locked --target x86_64-pc-windows-gnu
+      - name: Package
+        run: |
+          cp target/x86_64-pc-windows-gnu/release/ncmd.exe ncmd.exe
+          sha256sum ncmd.exe > ncmd.exe.sha256
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ncmd.exe
+            ncmd.exe.sha256
+          generate_release_notes: true
+      - name: Update Scoop manifest
+        run: |
+          python3 scripts/update-scoop.py "${GITHUB_REF_NAME#v}" "$(cut -d' ' -f1 ncmd.exe.sha256)" "$GITHUB_REPOSITORY"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/ncmd.json
+          git commit -m "scoop: ncmd ${GITHUB_REF_NAME}" || exit 0
+          git push origin HEAD:${{ github.event.repository.default_branch }}

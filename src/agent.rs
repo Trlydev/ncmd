@@ -48,6 +48,9 @@ struct Request {
     /// Upgrade: start the agent from this exe, then exit.
     #[serde(default)]
     restart: Option<String>,
+    /// The client's own exe: the command runs with the caller's ncmd version, not the agent's.
+    #[serde(default)]
+    exe: Option<String>,
 }
 
 fn pipe_name(session: u32) -> String {
@@ -138,9 +141,44 @@ fn read_frame(r: &mut impl Read) -> std::io::Result<(u8, Vec<u8>)> {
 // ------------------------------------------------------------------ server
 
 /// `ncmd agent run` — serve until the session ends (or `ncmd agent stop`).
+/// The agent runs from a private copy so it never locks the exe a user, Scoop or winget wants to
+/// replace. If we aren't that copy yet: refresh the copy, start it, and return true (caller exits).
+fn relaunch_from_private_copy() -> Result<bool> {
+    let me = std::env::current_exe()?;
+    let dir = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .context("%LOCALAPPDATA% not set")?
+        .join("ncmd")
+        .join("agent");
+    if me.parent().is_some_and(|p| p.eq(&dir)) {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(&dir)?;
+    // leftovers from earlier upgrades (were in use then)
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().starts_with("old-") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let copy = dir.join("ncmd.exe");
+    if copy.exists() && std::fs::remove_file(&copy).is_err() {
+        // an old agent may still be running from it for a moment: move it aside (allowed while running)
+        std::fs::rename(&copy, dir.join(format!("old-{}.exe", std::process::id())))?;
+    }
+    std::fs::copy(&me, &copy).context("copy agent")?;
+    debug!("agent: relaunching from private copy {}", copy.display());
+    spawn_detached(&copy)?;
+    Ok(true)
+}
+
 pub fn serve() -> Result<()> {
     if !has_desktop() {
         bail!("the agent must run inside a desktop session");
+    }
+    if relaunch_from_private_copy()? {
+        return Ok(());
     }
     let session = current_session();
     let name = h(&pipe_name(session));
@@ -219,7 +257,14 @@ fn handle(conn: File) -> Result<()> {
         std::process::exit(0);
     }
     debug!("agent: run {:?} in {}", req.args, req.cwd);
-    let mut cmd = Command::new(std::env::current_exe()?);
+    // Run the caller's ncmd (same user, so no privilege is gained); fall back to our own copy.
+    let exe = req
+        .exe
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+        .map_or_else(std::env::current_exe, Ok)?;
+    let mut cmd = Command::new(exe);
     cmd.args(&req.args)
         .env(RELAYED_ENV, "1")
         .stdin(if req.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -366,6 +411,7 @@ pub fn relay(args: &[String]) -> Result<i32> {
         stdin,
         quit: false,
         restart: None,
+        exe: std::env::current_exe().ok().map(|p| p.display().to_string()),
     };
     debug!("agent: relaying {:?} to session {session}", req.args);
     let mut line = serde_json::to_vec(&req)?;
