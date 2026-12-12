@@ -312,6 +312,132 @@ Check 'delayed shutdown + abort' {
     N abort-shutdown | Out-Null; $global:rc -ne 0
 }
 
+# ======================================================================== v0.3.0: registry
+$RK = 'HKCU\Software\ncmd-smoke'; $PK = 'HKCU:\Software\ncmd-smoke'
+Remove-Item $PK -Recurse -ErrorAction SilentlyContinue
+Check 'reg set/get types' {
+    N0 reg set $RK Str 'hello wörld' | Out-Null
+    N0 reg set $RK Num 0x2A --type dword | Out-Null
+    N0 reg set $RK Big 5000000000 --type qword | Out-Null
+    N0 reg set $RK Lst a 'b c' d --type multi | Out-Null
+    N0 reg set $RK Bin 'de ad BE EF' --type binary | Out-Null
+    N0 reg set $RK Exp '%SystemRoot%\x' --type expand | Out-Null
+    N0 reg set $RK '@' 'default value' | Out-Null
+    $p = Get-ItemProperty $PK
+    Assert ($p.Str -eq 'hello wörld') "Str=$($p.Str)"
+    Assert ($p.Num -eq 42) "Num=$($p.Num)"
+    Assert ($p.Big -eq 5000000000) "Big=$($p.Big)"
+    Assert (($p.Lst -join '|') -eq 'a|b c|d') "Lst=$($p.Lst -join '|')"
+    Assert ((($p.Bin | % { '{0:x2}' -f $_ }) -join '') -eq 'deadbeef') "Bin"
+    Assert ((Get-Item $PK).GetValueKind('Exp') -eq 'ExpandString') "Exp kind"
+    Assert ($p.'(default)' -eq 'default value') "default=$($p.'(default)')"
+    Assert ((N0 reg get $RK Num) -eq '42') "get Num"
+    Assert ((N0 reg get $RK Lst) -eq "a`nb c`nd") "get Lst"
+    (J reg get $RK Str).data -eq 'hello wörld'
+}
+Check 'reg list/exists' {
+    N0 reg set "$RK\Sub" x 1 | Out-Null
+    $l = (N0 reg list $RK --json) | ConvertFrom-Json
+    Assert ($l.subkeys -contains 'Sub') "subkeys: $($l.subkeys)"
+    Assert (@($l.values).Count -eq 7) "values: $(@($l.values).Count)"
+    N reg exists $RK Num | Out-Null; Assert ($global:rc -eq 0) "exists value"
+    N reg exists $RK Nope | Out-Null; Assert ($global:rc -eq 1) "missing value"
+    N reg exists "$RK\Nope" | Out-Null; $global:rc -eq 1
+}
+Check 'reg del value/tree' {
+    N0 reg del $RK Num | Out-Null
+    Assert ($null -eq (Get-ItemProperty $PK).Num) "Num still there"
+    N reg del $RK | Out-Null; Assert ($global:rc -ne 0 -and $global:err -match 'tree') "del without value must refuse: $global:err"
+    N0 reg del $RK --tree | Out-Null
+    -not (Test-Path $PK)
+}
+Check 'reg errors are friendly' {
+    N reg set 'HKLM\SOFTWARE\ncmd-smoke' x 1 | Out-Null
+    Assert ($global:rc -ne 0 -and $global:err -match 'elevated') "HKLM write as normal user: $global:err"
+    N reg get 'Software\X' | Out-Null
+    ($global:rc -ne 0) -and ($global:err -match 'registry root')
+}
+
+# ======================================================================== INI
+Check 'ini set/get/del' {
+    $f = "$tmp\t.ini"
+    N0 ini set $f General Theme dark | Out-Null
+    N0 ini set $f General Size 12 | Out-Null
+    N0 ini set $f Other Key 'a value' | Out-Null
+    Assert ((N0 ini get $f General Theme) -eq 'dark') "get"
+    N ini get $f General Nope | Out-Null; Assert ($global:rc -eq 1) "missing key -> exit 1"
+    N0 ini del $f General Theme | Out-Null
+    $c = Get-Content $f -Raw
+    Assert ($c -notmatch 'Theme' -and $c -match 'Size=12') "after del key: $c"
+    N0 ini del $f Other | Out-Null
+    (Get-Content $f -Raw) -notmatch 'Other'
+}
+
+# ======================================================================== shortcuts / recycle / refresh
+$wsh = New-Object -ComObject WScript.Shell
+Check 'shortcut to program' {
+    $p = N0 shortcut notepad.exe $tmp --name 'My Notepad' --args 'x.txt' --icon 'shell32.dll,4' --description 'test' --show max
+    $l = $wsh.CreateShortcut("$tmp\My Notepad.lnk")
+    Assert ($p -eq "$tmp\My Notepad.lnk") "printed $p"
+    ($l.TargetPath -match 'notepad.exe$') -and ($l.Arguments -eq 'x.txt') -and ($l.Description -eq 'test') -and ($l.WindowStyle -eq 3) -and ($l.IconLocation -match 'shell32.dll,4')
+}
+Check 'shortcut to URL' {
+    N0 shortcut https://example.com/page $tmp | Out-Null
+    (Get-Content "$tmp\example.com.url" -Raw) -match 'URL=https://example.com/page'
+}
+Check 'shortcut running an ncmd command' {
+    N0 shortcut --ncmd 'vol mute' $tmp --hotkey ctrl+alt+m | Out-Null
+    $l = $wsh.CreateShortcut("$tmp\ncmd vol mute.lnk")
+    ($l.TargetPath -match 'conhost.exe$') -and ($l.Arguments -match '--headless ".*ncmd.exe" vol mute') -and ($l.Hotkey -eq 'Alt+Ctrl+M')
+}
+Check 'shortcut to desktop keyword' {
+    $p = N0 shortcut notepad.exe desktop --name 'ncmd-smoke'
+    $ok = (Test-Path $p) -and ($p -like "$([Environment]::GetFolderPath('Desktop'))*"); Remove-Item $p; $ok
+}
+Check 'recycle' {
+    Set-Content "$tmp\trash-me.txt" 'x'; New-Item -ItemType Directory "$tmp\trash-dir" | Out-Null
+    N0 recycle "$tmp\trash-me.txt" "$tmp\trash-dir" | Out-Null
+    Assert (-not (Test-Path "$tmp\trash-me.txt") -and -not (Test-Path "$tmp\trash-dir")) "still on disk"
+    $bin = (New-Object -ComObject Shell.Application).Namespace(10).Items() | % { $_.Name }
+    Assert (($bin -contains 'trash-me.txt') -or ($bin -contains 'trash-me')) "not in recycle bin: $bin"
+    N recycle "$tmp\does-not-exist" | Out-Null; $global:rc -ne 0
+}
+Check 'refresh' { N0 refresh | Out-Null; N0 refresh env | Out-Null; $true }
+
+# ======================================================================== processes
+Check 'proc suspend/resume' {
+    $p = Start-Process ping -ArgumentList '-n 60 127.0.0.1' -PassThru -WindowStyle Hidden; Start-Sleep -Milliseconds 300
+    N0 proc suspend $p.Id | Out-Null
+    $p.Refresh(); $s = @($p.Threads | ? { $_.WaitReason -eq 'Suspended' }).Count
+    Assert ($s -eq $p.Threads.Count) "$s of $($p.Threads.Count) threads suspended"
+    N0 proc resume $p.Id | Out-Null
+    $p.Refresh(); $s = @($p.Threads | ? { $_.ThreadState -eq 'Wait' -and $_.WaitReason -eq 'Suspended' }).Count
+    $p.Kill(); $s -eq 0
+}
+Check 'proc affinity' {
+    $p = Start-Process ping -ArgumentList '-n 60 127.0.0.1' -PassThru -WindowStyle Hidden
+    N0 proc affinity $p.Id 0 | Out-Null; $p.Refresh(); $a = [int64]$p.ProcessorAffinity
+    $shown = N0 proc affinity $p.Id
+    $p.Kill()
+    Assert ($a -eq 1) "affinity mask $a"; $shown -match 'cpus 0$'
+}
+
+# ======================================================================== play
+$wav = "$env:SystemRoot\Media\Windows Ding.wav"
+Check 'play wav (blocks until done)' { $sw = [Diagnostics.Stopwatch]::StartNew(); N0 play $wav --volume 5 | Out-Null; $sw.ElapsedMilliseconds -ge 300 }
+Check 'play --for stops early' {
+    $sw = [Diagnostics.Stopwatch]::StartNew(); N0 play "$env:SystemRoot\Media\Alarm01.wav" --for 400 --volume 5 | Out-Null
+    ($sw.ElapsedMilliseconds -ge 350) -and ($sw.ElapsedMilliseconds -lt 2500)
+}
+Check 'play --background is really audible (audio session appears)' {
+    $sw = [Diagnostics.Stopwatch]::StartNew(); N0 play "$env:SystemRoot\Media\Alarm01.wav" --background --loop --for 4000 --volume 5 | Out-Null
+    Assert ($sw.ElapsedMilliseconds -lt 1500) "background didn't return quickly"
+    $seen = WaitFor { @(J vol apps | ? { $_.process -like 'ncmd*' }).Count -gt 0 } 3000
+    Get-CimInstance Win32_Process -Filter "Name='ncmd.exe'" | ? { $_.CommandLine -match ' play ' } | % { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    $seen
+}
+Check 'play missing file' { N play "$tmp\nope.mp3" | Out-Null; ($global:rc -ne 0) -and ($global:err -match 'no such file') }
+
 Write-Output ""
 Write-Output ("{0} passed, {1} failed, {2} skipped" -f $script:pass, $script:fail, $script:skip)
 if ($script:fail) { Write-Output ("failed: " + ($script:failed -join ', ')) }

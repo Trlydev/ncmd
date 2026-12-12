@@ -33,10 +33,11 @@ const UI: &str = "Messages, sound & screen";
 const SCRIPT: &str = "Scripting";
 const DIAG: &str = "Troubleshooting";
 const SETUP: &str = "Setup";
+const SYS: &str = "Registry, services & files";
 
 /// Topics in overview order, with how many examples the overview shows for each.
 const TOPICS: &[(&str, usize)] =
-    &[(AUDIO, 6), (WIN, 7), (PROC, 5), (DISP, 7), (INPUT, 5), (CLIP, 2), (UI, 5), (SCRIPT, 3), (SETUP, 2), (DIAG, 3)];
+    &[(AUDIO, 6), (WIN, 7), (PROC, 5), (DISP, 7), (SYS, 6), (INPUT, 5), (CLIP, 2), (UI, 5), (SCRIPT, 3), (SETUP, 2), (DIAG, 3)];
 
 #[rustfmt::skip]
 static EXAMPLES: &[Ex] = &[
@@ -46,6 +47,7 @@ static EXAMPLES: &[Ex] = &[
     nx(AUDIO, "vol default headphones", "switch the default output device", &["setdefaultsounddevice"], "Any part of the device name works. Add --mic for recording devices."),
     nx(AUDIO, "vol app spotify 40", "set one app's volume", &["setappvolume", "changeappvolume"], "Percent; add --relative to change by an amount. Works on every device, not just the default."),
     nx(AUDIO, "vol app-mute discord", "mute / unmute one app", &["muteappvolume"], ""),
+    nx(AUDIO, "play alarm.mp3", "play a sound file (--volume 50, --for 5000, --background)", &["mediaplay"], "NirCmd's duration argument is --for <ms> here."),
     ex(AUDIO, "vol get", "show the volume and mute state"),
     ex(AUDIO, "vol devices", "list playback and recording devices"),
     ex(AUDIO, "vol apps", "list apps that are playing audio"),
@@ -73,6 +75,8 @@ static EXAMPLES: &[Ex] = &[
     nx(PROC, "proc kill chrome", "force-quit a program (--tree for its children too)", &["killprocess"], "Name with or without .exe, or a process id."),
     nx(PROC, "proc close notepad", "ask a program to close", &["closeprocess"], ""),
     nx(PROC, "proc priority obs high", "change a program's priority", &["setprocesspriority"], ""),
+    nx(PROC, "proc suspend game", "freeze a program (proc resume unfreezes it)", &["suspendprocess", "resumeprocess"], ""),
+    nx(PROC, "proc affinity game 0-3", "limit a program to some CPUs", &["setprocessaffinity"], "CPU list like 0,2-3 instead of a bit mask."),
     ex(PROC, "exec --wait setup.exe", "run and wait; exit code is the program's"),
     ex(PROC, "proc list", "list running processes"),
     ex(PROC, "proc wait-close setup --timeout 60000", "wait until a program exits"),
@@ -92,6 +96,20 @@ static EXAMPLES: &[Ex] = &[
     ex(DISP, "keep-awake 3600 --display", "keep the PC and screen awake for an hour"),
     ex(DISP, "monitor list", "list monitors"),
 
+    nx(SYS, "reg set HKCU\\Software\\MyApp Count 5 --type dword", "write a registry value", &["regsetval"], "Types: sz (default), expand, dword, qword, multi, binary."),
+    nx(SYS, "reg get HKCU\\Software\\MyApp Count", "read a registry value (no value name = list the key)", &[], ""),
+    nx(SYS, "service restart spooler", "restart a service (start, stop, pause …)", &["service"], "Name or display name; waits until the service is up. Needs an elevated terminal."),
+    nx(SYS, "shortcut notepad.exe desktop", "create a shortcut (desktop, startmenu, startup, a folder)", &["urlshortcut"], "A URL target makes a .url web shortcut."),
+    nx(SYS, "recycle old.txt", "move files to the recycle bin", &["moverecyclebin"], ""),
+    nx(SYS, "ini set app.ini General Theme dark", "write an INI file value", &["inisetval"], ""),
+    nx(SYS, "reg del HKCU\\Software\\MyApp Count", "delete a value (--tree deletes a whole key)", &["regdelkey"], "regdelkey = ncmd reg del <key> --tree."),
+    nx(SYS, "reg open HKLM\\SOFTWARE\\Microsoft", "open regedit at a key", &["regedit"], ""),
+    nx(SYS, "ini get app.ini General Theme", "read an INI value (exit 1 if missing)", &[], ""),
+    nx(SYS, "ini del app.ini General Theme", "delete an INI key (no key = the whole section)", &["inidelsec"], ""),
+    nx(SYS, "service startup wsearch disabled", "change how a service starts", &[], ""),
+    nx(SYS, "service list --running", "list services", &[], ""),
+    nx(SYS, "shortcut --ncmd \"vol mute\" desktop --hotkey ctrl+alt+m", "a desktop shortcut / hotkey that runs an ncmd command", &["cmdshortcutkey"], ""),
+    nx(SYS, "refresh", "reload environment variables, policy, icons", &["shellrefresh"], ""),
     nx(INPUT, "key ctrl+shift+esc", "press a key combination", &["sendkeypress"], "Combos like ctrl+alt+del, win+d, f5, volup, playpause."),
     nx(INPUT, "type \"Grüße, 世界\"", "type any text into the focused window", &[], ""),
     nx(INPUT, "mouse move 100 200", "move the mouse", &["setcursor", "setcursorwin"], "Physical pixels, correct on high-DPI screens."),
@@ -134,11 +152,8 @@ static EXAMPLES: &[Ex] = &[
 
 /// NirCmd commands without an ncmd equivalent yet.
 static PLANNED: &[&str] = &[
-    "regsetval", "regdelval", "regdelkey", "regedit", "inisetval", "inidelval", "inidelsec", "service",
-    "shortcut", "cmdshortcut", "cmdshortcutkey", "urlshortcut", "moverecyclebin", "setfiletime",
-    "clonefiletime", "setfilefoldertime", "filldelete", "sysrefresh", "shellrefresh", "suspendprocess",
-    "resumeprocess", "setprocessaffinity", "runas", "runassystem", "setprimarydisplay",
-    "screensavertimeout", "mediaplay", "cdrom", "convertimage", "convertimages", "dlg", "dlgany",
+    "setfiletime", "clonefiletime", "setfilefoldertime", "filldelete", "runas", "runassystem",
+    "setprimarydisplay", "screensavertimeout", "cdrom", "convertimage", "convertimages", "dlg", "dlgany",
     "setsubunitvolumedb", "win setstyle", "win setexstyle", "win removestyle", "win sendmsg", "win postmsg",
     "win child", "win togglehide", "win setclientsize", "win iconize", "win activatelast",
 ];
@@ -389,7 +404,8 @@ mod tests {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert!(matches!(lookup_nircmd(&s(&["SetSysVolume", "32768"])), Some(Nir::Mapped(h)) if h[0].cmd == "vol set 50"));
         assert!(matches!(lookup_nircmd(&s(&["win", "settopmost"])), Some(Nir::Mapped(h)) if h[0].cmd.starts_with("win top")));
-        assert!(matches!(lookup_nircmd(&s(&["regsetval"])), Some(Nir::Planned(_))));
+        assert!(matches!(lookup_nircmd(&s(&["regsetval"])), Some(Nir::Mapped(h)) if h[0].cmd.starts_with("reg set")));
+        assert!(matches!(lookup_nircmd(&s(&["setfiletime"])), Some(Nir::Planned(_))));
         assert!(matches!(lookup_nircmd(&s(&["rasdial"])), Some(Nir::Dropped(..))));
         assert!(lookup_nircmd(&s(&["vol"])).is_none());
     }

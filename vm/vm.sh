@@ -135,7 +135,7 @@ test)
     NCMD_UI_TIMEOUT=600 "$0" uicmd "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\ncmd\\smoke.ps1${2:+ -Only $2}" || fails=$?
     # SSH relay: plain `ncmd` in an SSH session, desktop commands answered by the agent
     [[ -z ${2:-} || ssh == *${2}* ]] && {
-        r() { if [[ $2 == "$3" ]]; then echo "PASS  ssh: $1"; else echo "FAIL  ssh: $1 -- got [$2] want [$3]"; fails=$((${fails:-0}+1)); fi; }
+        r() { set -- "$1" "${2//$'\r'/}" "$3"; if [[ $2 == "$3" ]]; then echo "PASS  ssh: $1"; else echo "FAIL  ssh: $1 -- got [$2] want [$3]"; fails=$((${fails:-0}+1)); fi; }
         r "agent status"        "$(vssh 'ncmd agent status' | cut -c1-24)" "agent running in session"
         vssh 'ncmd clip set "relay ✓ 日本"' >/dev/null
         r "clip round trip"     "$(vssh 'ncmd clip get')" "relay ✓ 日本"
@@ -143,6 +143,18 @@ test)
         rc=0; vssh 'ncmd win exists nosuch-window-xyz' >/dev/null || rc=$?; r "exit code passes through" "$rc" "1"
         r "real desktop seen"   "$(vssh 'ncmd win list' | grep -c 'Program Manager')" "1"
         r "local cmd not relayed" "$(vssh 'ncmd -v proc exists explorer 2>&1' | grep -c relaying || true)" "0"
+        r "play via agent"      "$(vssh 'ncmd play "%SystemRoot%\Media\Windows Ding.wav" --volume 5 && echo ok')" "ok"
+        # services need admin: the SSH session is elevated
+        vssh 'ncmd service stop spooler' >/dev/null 2>&1
+        r "service stop"        "$(vssh 'ncmd service status spooler --json' | grep -o '"state": *"[a-z]*"' | tr -d ' ')" '"state":"stopped"'
+        vssh 'ncmd service start "print spooler"' >/dev/null 2>&1
+        r "service start (display name)" "$(vssh 'ncmd service status spooler --json' | grep -o '"state": *"[a-z]*"' | tr -d ' ')" '"state":"running"'
+        vssh 'ncmd service restart spooler' >/dev/null 2>&1; rc=$?
+        r "service restart"     "$rc" "0"
+        vssh 'ncmd service startup spooler manual' >/dev/null 2>&1
+        r "service startup"     "$(vssh 'ncmd service status spooler --json' | grep -o '"startup": *"[a-z]*"' | tr -d ' ')" '"startup":"manual"'
+        vssh 'ncmd service startup spooler auto' >/dev/null 2>&1
+        r "service ambiguous name is explained" "$(vssh 'ncmd service status win 2>&1' | grep -c 'be more specific')" "1"
     }
     exit ${fails:-0}
     ;;

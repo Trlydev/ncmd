@@ -143,7 +143,7 @@ pub fn package_manager(exe: &Path) -> Option<&'static str> {
 
 /// Scoop keeps each version in `apps\ncmd\<version>` and points `apps\ncmd\current` at the active
 /// one; the logon entry must use `current` or it breaks on the next `scoop update`.
-fn stable_path(exe: &Path) -> PathBuf {
+pub fn stable_path(exe: &Path) -> PathBuf {
     if package_manager(exe) == Some("Scoop")
         && let Some(app) = exe.parent().and_then(Path::parent)
     {

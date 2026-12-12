@@ -222,3 +222,114 @@ pub fn exec(o: &ExecOpts) -> Result<Option<u32>> {
     }
     Ok(code)
 }
+
+// ------------------------------------------------------------------ suspend / resume / affinity
+
+/// Suspend (true) or resume (false) every thread of the matching processes. Returns how many processes.
+pub fn suspend(target: &str, on: bool) -> Result<usize> {
+    let procs = resolve(target)?;
+    if procs.is_empty() {
+        bail!("no process matching '{target}'");
+    }
+    let me = std::process::id();
+    let pids: Vec<u32> = procs.iter().map(|p| p.pid).filter(|&p| p != me).collect();
+    let mut done = std::collections::HashSet::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)?;
+        let mut te = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+        if Thread32First(snap, &mut te).is_ok() {
+            loop {
+                if pids.contains(&te.th32OwnerProcessID) {
+                    match OpenThread(THREAD_SUSPEND_RESUME, false, te.th32ThreadID) {
+                        Ok(t) => {
+                            let r = if on { SuspendThread(t) } else { ResumeThread(t) };
+                            if r != u32::MAX {
+                                done.insert(te.th32OwnerProcessID);
+                            }
+                            let _ = CloseHandle(t);
+                        }
+                        Err(e) => debug!("proc: OpenThread {} of pid {}: {e}", te.th32ThreadID, te.th32OwnerProcessID),
+                    }
+                }
+                if Thread32Next(snap, &mut te).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    if done.is_empty() {
+        bail!("could not {} '{target}' (elevated or protected process? try an elevated terminal)", if on { "suspend" } else { "resume" });
+    }
+    Ok(done.len())
+}
+
+/// "0,2-3" -> bitmask; "all" -> every CPU.
+pub fn parse_cpus(spec: &str) -> Result<usize> {
+    let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(64).min(usize::BITS as usize);
+    if spec.eq_ignore_ascii_case("all") {
+        return Ok(if n >= usize::BITS as usize { usize::MAX } else { (1usize << n) - 1 });
+    }
+    let mut mask = 0usize;
+    for part in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (a, b) = match part.split_once('-') {
+            Some((a, b)) => (a.trim().parse::<usize>()?, b.trim().parse::<usize>()?),
+            None => {
+                let x = part.parse::<usize>().with_context(|| format!("'{part}' is not a CPU number"))?;
+                (x, x)
+            }
+        };
+        for c in a..=b {
+            if c >= n {
+                bail!("CPU {c} doesn't exist (this PC has {n}: 0-{})", n - 1);
+            }
+            mask |= 1 << c;
+        }
+    }
+    if mask == 0 {
+        bail!("no CPUs given");
+    }
+    Ok(mask)
+}
+
+pub fn set_affinity(target: &str, mask: usize) -> Result<usize> {
+    let procs = resolve(target)?;
+    if procs.is_empty() {
+        bail!("no process matching '{target}'");
+    }
+    for p in &procs {
+        unsafe {
+            let h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, false, p.pid)
+                .with_context(|| format!("open pid {}", p.pid))?;
+            let r = SetProcessAffinityMask(h, mask);
+            let _ = CloseHandle(h);
+            r.with_context(|| format!("set affinity of pid {}", p.pid))?;
+        }
+    }
+    Ok(procs.len())
+}
+
+pub fn get_affinity(pid: u32) -> Result<Vec<usize>> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
+        let (mut pm, mut sm) = (0usize, 0usize);
+        let r = GetProcessAffinityMask(h, &mut pm, &mut sm);
+        let _ = CloseHandle(h);
+        r?;
+        Ok((0..usize::BITS as usize).filter(|i| pm & (1 << i) != 0).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpus() {
+        assert_eq!(parse_cpus("0").unwrap(), 1);
+        assert_eq!(parse_cpus("0,1").unwrap(), 3);
+        assert!(parse_cpus("").is_err());
+        assert!(parse_cpus("99999").is_err());
+        assert!(parse_cpus("all").unwrap() >= 1);
+    }
+}

@@ -31,7 +31,7 @@ use windows::Win32::System::Pipes::*;
 use windows::Win32::System::RemoteDesktop::*;
 use windows::Win32::System::StationsAndDesktops::*;
 use windows::Win32::System::Threading::*;
-use windows::core::PWSTR;
+use windows::core::{PCWSTR, PWSTR};
 
 use crate::util::h;
 
@@ -528,21 +528,37 @@ fn session_user(session: u32) -> Option<String> {
     Some(format!("{}\\{user}", q(WTSDomainName).unwrap_or_default()))
 }
 
-fn my_account() -> String {
-    format!(
-        "{}\\{}",
-        std::env::var("USERDOMAIN").unwrap_or_default(),
-        std::env::var("USERNAME").unwrap_or_default()
-    )
+/// String SID of an account name like "PC\\user" (names differ by context: an SSH session may say
+/// WORKGROUP\\user where Windows says PCNAME\\user, so accounts are compared by SID).
+fn account_sid(account: &str) -> Option<String> {
+    unsafe {
+        let (mut sid_len, mut dom_len) = (0u32, 0u32);
+        let mut use_ = SID_NAME_USE::default();
+        let name = h(account);
+        let _ = LookupAccountNameW(PCWSTR::null(), &name, None, &mut sid_len, None, &mut dom_len, &mut use_);
+        if sid_len == 0 {
+            return None;
+        }
+        let mut sid = vec![0u8; sid_len as usize];
+        let mut dom = vec![0u16; dom_len.max(1) as usize];
+        LookupAccountNameW(PCWSTR::null(), &name, Some(PSID(sid.as_mut_ptr() as *mut c_void)), &mut sid_len, Some(PWSTR(dom.as_mut_ptr())), &mut dom_len, &mut use_).ok()?;
+        let mut s = PWSTR::null();
+        ConvertSidToStringSidW(PSID(sid.as_mut_ptr() as *mut c_void), &mut s).ok()?;
+        let out = s.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(s.0 as *mut c_void)));
+        out
+    }
 }
 
 /// From a session without a desktop (SSH): start the agent in the desktop session of the same
 /// user, via a one-shot Task Scheduler task with an interactive logon (no password, no prompt).
 pub fn start_in_desktop(exe: &std::path::Path) -> Result<u32> {
-    let me = my_account();
-    let session = candidate_sessions()
+    let me_sid = user_sid(None)?;
+    let me = format!("{}\\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default());
+    let (session, account) = candidate_sessions()
         .into_iter()
-        .find(|&s| session_user(s).is_some_and(|u| u.eq_ignore_ascii_case(&me)))
+        .filter_map(|s| session_user(s).map(|u| (s, u)))
+        .find(|(_, u)| account_sid(u).is_some_and(|sid| sid == me_sid))
         .with_context(|| {
             let who: Vec<String> = candidate_sessions().into_iter().filter_map(session_user).collect();
             if who.is_empty() {
@@ -562,7 +578,7 @@ pub fn start_in_desktop(exe: &std::path::Path) -> Result<u32> {
         }
         Ok(())
     };
-    run(&["/create", "/f", "/tn", &name, "/tr", &tr, "/sc", "once", "/st", "23:59", "/it", "/ru", &me])?;
+    run(&["/create", "/f", "/tn", &name, "/tr", &tr, "/sc", "once", "/st", "23:59", "/it", "/ru", &account])?;
     let r = run(&["/run", "/tn", &name]);
     // wait until it answers, then remove the task
     let up = r.is_ok() && wait_for_agent(|_| true);
@@ -576,6 +592,7 @@ pub fn start_in_desktop(exe: &std::path::Path) -> Result<u32> {
 
 /// Start the agent detached in the current desktop session, without a console window.
 pub fn spawn_detached(exe: &std::path::Path) -> Result<()> {
+    crate::util::stdio_not_inheritable();
     Command::new(exe)
         .args(["agent", "run"])
         .env_remove(RELAYED_ENV)

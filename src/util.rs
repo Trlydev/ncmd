@@ -113,6 +113,23 @@ impl Toggle {
     }
 }
 
+/// Before starting a process that outlives us: make our stdin/stdout/stderr non-inheritable.
+/// Otherwise the child holds e.g. an SSH session's output pipe open and whoever reads our output
+/// (ssh, the agent, a script) waits until the child exits.
+pub fn stdio_not_inheritable() {
+    use windows::Win32::Foundation::{HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation};
+    use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        unsafe {
+            if let Ok(h) = GetStdHandle(which)
+                && !h.is_invalid()
+            {
+                let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
+            }
+        }
+    }
+}
+
 /// Running with an elevated (administrator) token?
 pub fn is_elevated() -> bool {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};

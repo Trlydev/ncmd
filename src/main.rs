@@ -12,6 +12,9 @@ mod install;
 mod misc;
 mod power;
 mod process;
+mod reg;
+mod service;
+mod shell;
 mod util;
 mod window;
 
@@ -146,6 +149,45 @@ enum Cmd {
     /// Clipboard (replaces clipboard set/readfile/writefile/clear)
     #[command(subcommand)]
     Clip(ClipCmd),
+    /// Play an audio file (mp3, wav, wma, m4a, mid …): `ncmd play song.mp3 --volume 50` (replaces mediaplay)
+    Play {
+        file: String,
+        /// 0-100 (this playback only; the system volume is unchanged)
+        #[arg(long)]
+        volume: Option<u32>,
+        /// Stop after this many milliseconds
+        #[arg(long = "for", value_name = "MS")]
+        for_ms: Option<u64>,
+        /// Start over when it ends (until --for or Ctrl+C)
+        #[arg(long = "loop")]
+        repeat: bool,
+        /// Return immediately; keep playing in the background
+        #[arg(long)]
+        background: bool,
+    },
+    /// Read / write / delete registry values and keys (replaces regsetval, regdelval, regdelkey, regedit)
+    #[command(subcommand)]
+    Reg(RegCmd),
+    /// Read / write INI files (replaces inisetval, inidelval, inidelsec)
+    #[command(subcommand)]
+    Ini(IniCmd),
+    /// Start / stop / configure Windows services (replaces `service …`)
+    #[command(subcommand, visible_alias = "svc")]
+    Service(ServiceCmd),
+    /// Create a shortcut (.lnk, or .url for web links): `ncmd shortcut notepad.exe desktop`
+    /// (replaces shortcut, urlshortcut, cmdshortcut)
+    Shortcut(ShortcutArgs),
+    /// Move files or folders to the recycle bin (replaces moverecyclebin)
+    Recycle {
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Make Windows reload settings: environment variables, policy, regional settings, icons
+    /// (replaces sysrefresh, shellrefresh)
+    Refresh {
+        #[arg(value_enum, default_value = "all")]
+        what: shell::Refresh,
+    },
     /// Text to speech (SAPI)
     Speak {
         text: String,
@@ -224,6 +266,140 @@ enum AgentCmd {
     Stop,
     /// Start the agent now (it normally starts at logon)
     Start,
+}
+
+// ------------------------------------------------------------------ reg / ini / service / shortcut
+
+#[derive(Subcommand)]
+enum RegCmd {
+    /// Print a value (or all values of the key): `ncmd reg get HKCU\Software\X Name`
+    Get {
+        key: String,
+        /// Value name; `@` = the key's default value
+        value: Option<String>,
+    },
+    /// Set a value (creates the key): `ncmd reg set HKCU\Software\X Count 5 --type dword`
+    #[command(allow_negative_numbers = true)]
+    Set {
+        key: String,
+        /// Value name; `@` = the key's default value
+        value: String,
+        /// Data; several words for --type multi (one string each). Data starting with - : put it after --
+        #[arg(required = true)]
+        data: Vec<String>,
+        #[arg(long = "type", short, value_enum, default_value = "sz")]
+        kind: reg::RegType,
+    },
+    /// Delete a value, or with --tree the key and everything under it
+    #[command(alias = "delete")]
+    Del {
+        key: String,
+        value: Option<String>,
+        /// Delete the whole key with all subkeys
+        #[arg(long, conflicts_with = "value")]
+        tree: bool,
+    },
+    /// List subkeys and values
+    #[command(alias = "ls")]
+    List { key: String },
+    /// Exit 0 if the key (or value) exists, 1 if not
+    Exists { key: String, value: Option<String> },
+    /// Open regedit at this key
+    Open { key: String },
+}
+
+#[derive(Subcommand)]
+enum IniCmd {
+    /// Print a value: `ncmd ini get settings.ini General Theme` (exit 1 if missing)
+    Get { file: String, section: String, key: String },
+    /// Set a value (creates file / section as needed)
+    Set { file: String, section: String, key: String, value: String },
+    /// Delete a key, or the whole section if no key is given
+    #[command(alias = "delete")]
+    Del { file: String, section: String, key: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum ServiceCmd {
+    /// List services (optional name filter)
+    List {
+        filter: Option<String>,
+        /// Only running services
+        #[arg(long)]
+        running: bool,
+    },
+    /// State, startup type and pid of a service
+    Status { name: String },
+    /// Start (waits until running)
+    Start {
+        name: String,
+        #[arg(long, default_value_t = 30000)]
+        timeout: u64,
+    },
+    /// Stop (waits until stopped)
+    Stop {
+        name: String,
+        #[arg(long, default_value_t = 30000)]
+        timeout: u64,
+    },
+    /// Stop, then start
+    Restart {
+        name: String,
+        #[arg(long, default_value_t = 30000)]
+        timeout: u64,
+    },
+    Pause {
+        name: String,
+        #[arg(long, default_value_t = 30000)]
+        timeout: u64,
+    },
+    /// Resume a paused service
+    #[command(alias = "resume")]
+    Continue {
+        name: String,
+        #[arg(long, default_value_t = 30000)]
+        timeout: u64,
+    },
+    /// Startup type: auto, delayed, manual, disabled
+    Startup {
+        name: String,
+        #[arg(value_enum)]
+        kind: service::Startup,
+    },
+}
+
+#[derive(Args)]
+struct ShortcutArgs {
+    /// Program, file, folder or URL (omit with --ncmd)
+    #[arg(required_unless_present = "ncmd")]
+    target: Option<String>,
+    /// desktop (default), startmenu, startup, a folder, or a full path ending in .lnk
+    #[arg(default_value = "desktop")]
+    location: String,
+    /// Shortcut name (default: the target's name)
+    #[arg(long, short)]
+    name: Option<String>,
+    /// Make the shortcut run an ncmd command, e.g. --ncmd "vol mute" (no console window flashes);
+    /// then the first argument is the location
+    #[arg(long)]
+    ncmd: Option<String>,
+    /// Arguments for the target
+    #[arg(long, allow_hyphen_values = true)]
+    args: Option<String>,
+    /// Icon file, optionally with index: shell32.dll,4
+    #[arg(long)]
+    icon: Option<String>,
+    /// Working directory (default: the target's folder)
+    #[arg(long)]
+    workdir: Option<String>,
+    /// Global hotkey (desktop / start menu shortcuts): ctrl+alt+m
+    #[arg(long)]
+    hotkey: Option<String>,
+    #[arg(long, value_enum, default_value = "normal")]
+    show: process::Show,
+    /// Tooltip text
+    #[arg(long)]
+    description: Option<String>,
 }
 
 // ------------------------------------------------------------------ vol
@@ -431,6 +607,12 @@ enum ProcCmd {
     },
     /// Exit 0 if running, 1 if not
     Exists { target: String },
+    /// Freeze a process (all its threads) until `proc resume`
+    Suspend { target: String },
+    /// Unfreeze a suspended process
+    Resume { target: String },
+    /// Which CPUs a process may use: `ncmd proc affinity game 0-3` (no CPUs given = show)
+    Affinity { target: String, cpus: Option<String> },
     /// Wait until the process exits (exit 1 on timeout)
     WaitClose {
         target: String,
@@ -721,6 +903,9 @@ fn needs_desktop(c: &Cmd) -> bool {
         c,
         Cmd::Win(_)
             | Cmd::Exec(_)
+            | Cmd::Play { .. }
+            | Cmd::Refresh { .. }
+            | Cmd::Reg(RegCmd::Open { .. })
             | Cmd::Monitor(_)
             | Cmd::Brightness(_)
             | Cmd::SetDisplay(_)
@@ -939,6 +1124,27 @@ fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
                 }
                 ProcCmd::Priority { target, level } => process::set_priority(&target, level).map(|_| 0),
                 ProcCmd::Exists { target } => Ok(if process::resolve(&target)?.is_empty() { 1 } else { 0 }),
+                ProcCmd::Suspend { target } => {
+                    let n = process::suspend(&target, true)?;
+                    eprintln!("suspended {n} process(es)");
+                    Ok(0)
+                }
+                ProcCmd::Resume { target } => {
+                    let n = process::suspend(&target, false)?;
+                    eprintln!("resumed {n} process(es)");
+                    Ok(0)
+                }
+                ProcCmd::Affinity { target, cpus: None } => {
+                    for p in process::resolve(&target)? {
+                        let c = process::get_affinity(p.pid)?;
+                        println!("{:>6} {:<24} cpus {}", p.pid, p.name, c.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
+                    }
+                    Ok(0)
+                }
+                ProcCmd::Affinity { target, cpus: Some(c) } => {
+                    process::set_affinity(&target, process::parse_cpus(&c)?)?;
+                    Ok(0)
+                }
                 ProcCmd::WaitClose { target, timeout } => {
                     Ok(if process::wait_close(&target, timeout)? { 0 } else { 1 })
                 }
@@ -1096,6 +1302,130 @@ fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
             ClipCmd::Clear => misc::clip_clear()?,
         },
 
+        Cmd::Play { file, volume, for_ms, repeat, background } => {
+            if background {
+                // a detached copy of ourselves keeps playing after we return
+                use std::os::windows::process::CommandExt;
+                let mut a = vec!["play".to_string(), file];
+                if let Some(v) = volume {
+                    a.extend(["--volume".into(), v.to_string()]);
+                }
+                if let Some(ms) = for_ms {
+                    a.extend(["--for".into(), ms.to_string()]);
+                }
+                if repeat {
+                    a.push("--loop".into());
+                }
+                util::stdio_not_inheritable();
+                std::process::Command::new(std::env::current_exe()?)
+                    .args(&a)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(0x0800_0000 | 0x0000_0008)
+                    .spawn()?;
+            } else {
+                shell::play(&shell::Play { file: &file, volume, for_ms, repeat })?;
+            }
+        }
+        Cmd::Reg(r) => match r {
+            RegCmd::Get { key, value: Some(v) } => {
+                let x = reg::get(&key, &v)?;
+                if json { print_json(&x) } else { println!("{}", x.text()) }
+            }
+            RegCmd::Get { key, value: None } | RegCmd::List { key } => {
+                let l = reg::list(&key)?;
+                if json {
+                    print_json(&l)
+                } else {
+                    for k in &l.subkeys {
+                        println!("{k}\\");
+                    }
+                    for v in &l.values {
+                        println!("{:<28} {:<7} {}", v.name, v.kind, v.text().replace('\n', " | "));
+                    }
+                }
+            }
+            RegCmd::Set { key, value, data, kind } => reg::set(&key, &value, &data, kind)?,
+            RegCmd::Del { key, value: Some(v), .. } => reg::delete_value(&key, &v)?,
+            RegCmd::Del { key, value: None, tree: true } => reg::delete_key(&key)?,
+            RegCmd::Del { key, value: None, tree: false } => {
+                bail!("give a value name to delete, or --tree to delete the key '{key}' with everything under it")
+            }
+            RegCmd::Exists { key, value } => return Ok(if reg::exists(&key, value.as_deref()) { 0 } else { 1 }),
+            RegCmd::Open { key } => reg::open_in_regedit(&key)?,
+        },
+        Cmd::Ini(i) => match i {
+            IniCmd::Get { file, section, key } => match reg::ini_get(&file, &section, &key)? {
+                Some(v) => println!("{v}"),
+                None => return Ok(1),
+            },
+            IniCmd::Set { file, section, key, value } => reg::ini_write(&file, &section, Some(&key), Some(&value))?,
+            IniCmd::Del { file, section, key } => reg::ini_write(&file, &section, key.as_deref(), None)?,
+        },
+        Cmd::Service(sc) => match sc {
+            ServiceCmd::List { filter, running } => {
+                let f = filter.map(|f| f.to_lowercase());
+                let l: Vec<_> = service::list()?
+                    .into_iter()
+                    .filter(|x| !running || x.state == "running")
+                    .filter(|x| f.as_ref().is_none_or(|f| x.name.to_lowercase().contains(f.as_str()) || x.display_name.to_lowercase().contains(f.as_str())))
+                    .collect();
+                if json {
+                    print_json(&l)
+                } else {
+                    for x in l {
+                        println!("{:<9} {:<32} {}", x.state, x.name, x.display_name)
+                    }
+                }
+            }
+            ServiceCmd::Status { name } => {
+                let st = service::status(&name)?;
+                if json {
+                    print_json(&st)
+                } else {
+                    println!("{} ({}): {}, startup {}{}", st.display_name, st.name, st.state, st.startup, if st.pid > 0 { format!(", pid {}", st.pid) } else { String::new() })
+                }
+            }
+            ServiceCmd::Start { name, timeout } => eprintln!("{}", service::control(&name, service::Action::Start, timeout)?),
+            ServiceCmd::Stop { name, timeout } => eprintln!("{}", service::control(&name, service::Action::Stop, timeout)?),
+            ServiceCmd::Restart { name, timeout } => eprintln!("{}", service::control(&name, service::Action::Restart, timeout)?),
+            ServiceCmd::Pause { name, timeout } => eprintln!("{}", service::control(&name, service::Action::Pause, timeout)?),
+            ServiceCmd::Continue { name, timeout } => eprintln!("{}", service::control(&name, service::Action::Continue, timeout)?),
+            ServiceCmd::Startup { name, kind } => eprintln!("{}", service::set_startup(&name, kind)?),
+        },
+        Cmd::Shortcut(a) => {
+            // with --ncmd there is no target: `shortcut --ncmd "vol mute" desktop` -> location = desktop
+            let location = match (&a.ncmd, &a.target) {
+                (Some(_), Some(t)) => t.clone(),
+                _ => a.location.clone(),
+            };
+            let (target, args) = match &a.ncmd {
+                Some(c) => {
+                    let (t, x) = shell::ncmd_command_target(c)?;
+                    (t, Some(x))
+                }
+                None => (a.target.clone().unwrap_or_default(), a.args.clone()),
+            };
+            let name = a.name.clone().or_else(|| a.ncmd.as_ref().map(|c| format!("ncmd {c}")));
+            let p = shell::shortcut(&shell::Shortcut {
+                target: &target,
+                args: args.as_deref(),
+                where_: &location,
+                name: name.as_deref(),
+                icon: a.icon.as_deref(),
+                workdir: a.workdir.as_deref(),
+                hotkey: a.hotkey.as_deref(),
+                show: a.show,
+                description: a.description.as_deref(),
+            })?;
+            println!("{}", p.display());
+        }
+        Cmd::Recycle { paths } => {
+            let n = shell::recycle(&paths)?;
+            eprintln!("moved {n} item(s) to the recycle bin");
+        }
+        Cmd::Refresh { what } => shell::refresh(what),
         Cmd::Speak { text, rate, volume, xml } => misc::speak(&text, rate, volume, xml)?,
         Cmd::Msgbox(m) => {
             let (name, code) = misc::msgbox(&m.text, &m.title, m.icon, m.buttons, m.topmost);

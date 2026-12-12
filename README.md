@@ -114,6 +114,20 @@ Typing a NirCmd command by mistake (`ncmd setsysvolume 32768`) prints the ncmd e
 | `savescreenshot f.png` | `ncmd screenshot f.png` (`--monitor 1`, `--window active`, `--region x y w h`, `--clipboard`) |
 | — | `ncmd get-pixel [x y]` |
 | `emptybin` | `ncmd empty-bin` |
+| `mediaplay 5000 song.mp3` | `ncmd play song.mp3 --for 5000` (`--volume`, `--loop`, `--background`) |
+| `regsetval dword "HKCU\X" "N" 5` | `ncmd reg set HKCU\X N 5 --type dword` |
+| `regdelval` / `regdelkey` | `ncmd reg del <key> <value>` / `ncmd reg del <key> --tree` |
+| `regedit "HKLM\SOFTWARE"` | `ncmd reg open HKLM\SOFTWARE` |
+| — | `ncmd reg get`, `reg list`, `reg exists` |
+| `inisetval` / `inidelval` / `inidelsec` | `ncmd ini set` / `ini del <file> <section> <key>` / `ini del <file> <section>` |
+| `service restart spooler` | `ncmd service restart spooler` (name or display name; waits until done) |
+| `service auto spooler` | `ncmd service startup spooler auto` (`delayed`, `manual`, `disabled`) |
+| `shortcut` / `urlshortcut` | `ncmd shortcut notepad.exe desktop` / `ncmd shortcut https://… desktop` |
+| `cmdshortcut` / `cmdshortcutkey` | `ncmd shortcut --ncmd "vol mute" desktop --hotkey ctrl+alt+m` |
+| `moverecyclebin file` | `ncmd recycle file` |
+| `suspendprocess` / `resumeprocess` | `ncmd proc suspend game` / `ncmd proc resume game` |
+| `setprocessaffinity game 0 1` | `ncmd proc affinity game 0-1` |
+| `sysrefresh` / `shellrefresh` | `ncmd refresh` (`env`, `policy`, `intl`, `shell`) |
 | `wait 500` | `ncmd wait 500` |
 | `script file.ncl` | `ncmd script file.txt` |
 | `loop 5 1000 …` | `ncmd repeat 5 --interval 1000 -- key volup` |
