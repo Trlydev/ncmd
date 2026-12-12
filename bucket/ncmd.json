@@ -4,7 +4,7 @@
     "homepage": "https://github.com/Trlydev/ncmd",
     "license": "MIT",
     "url": "https://github.com/Trlydev/ncmd/releases/download/v0.2.0/ncmd.exe",
-    "hash": "a74e4d12084c72699401e8eb1d8fe270cee64876a2e6a3d15b06e61126e966ff",
+    "hash": "d2eae92e6e4f49c79412fc39da909325aa724949c387b4ff620d137dc5e86e0d",
     "bin": "ncmd.exe",
     "post_install": "& \"$dir\\ncmd.exe\" install --agent-only | Out-Null",
     "pre_uninstall": "& \"$dir\\ncmd.exe\" uninstall --agent-only | Out-Null",
