@@ -1,0 +1,130 @@
+use serde::Serialize;
+use windows::core::HSTRING;
+
+pub fn from_wide(buf: &[u16]) -> String {
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..n])
+}
+
+pub fn copy_to_wide(dst: &mut [u16], s: &str) {
+    let w: Vec<u16> = s.encode_utf16().take(dst.len().saturating_sub(1)).collect();
+    dst[..w.len()].copy_from_slice(&w);
+    dst[w.len()] = 0;
+}
+
+pub fn h(s: &str) -> HSTRING {
+    HSTRING::from(s)
+}
+
+pub fn print_json<T: Serialize>(v: &T) {
+    println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
+}
+
+pub fn sleep_ms(ms: u64) {
+    if ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+}
+
+/// Lowercase, strip a trailing ".exe" so "Spotify", "spotify.exe" compare equal.
+pub fn norm_exe(s: &str) -> String {
+    let l = s.to_lowercase();
+    l.strip_suffix(".exe").map(str::to_string).unwrap_or(l)
+}
+
+/// Quote one argument per the MSVCRT CommandLineToArgvW rules.
+pub fn quote_arg(a: &str) -> String {
+    if !a.is_empty() && !a.contains([' ', '\t', '"', '\n']) {
+        return a.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut bs = 0usize;
+    for c in a.chars() {
+        match c {
+            '\\' => bs += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(bs * 2 + 1));
+                out.push('"');
+                bs = 0;
+            }
+            _ => {
+                out.push_str(&"\\".repeat(bs));
+                out.push(c);
+                bs = 0;
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(bs * 2));
+    out.push('"');
+    out
+}
+
+/// Split a script line into args: whitespace-separated, "double" or 'single' quotes group.
+pub fn split_line(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_tok = false;
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some('"') if c == '\\' && matches!(chars.peek(), Some('"') | Some('\\')) => {
+                cur.push(chars.next().unwrap())
+            }
+            Some(_) => cur.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                in_tok = true;
+            }
+            None if c.is_whitespace() => {
+                if in_tok {
+                    out.push(std::mem::take(&mut cur));
+                    in_tok = false;
+                }
+            }
+            None => {
+                cur.push(c);
+                in_tok = true;
+            }
+        }
+    }
+    if in_tok {
+        out.push(cur);
+    }
+    out
+}
+
+#[allow(clippy::enum_variant_names)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Toggle {
+    On,
+    Off,
+    Toggle,
+}
+
+impl Toggle {
+    pub fn apply(self, current: bool) -> bool {
+        match self {
+            Toggle::On => true,
+            Toggle::Off => false,
+            Toggle::Toggle => !current,
+        }
+    }
+}
+
+pub fn dpi_awareness() -> String {
+    use windows::Win32::UI::HiDpi::*;
+    unsafe {
+        let ctx = GetThreadDpiAwarenessContext();
+        let a = GetAwarenessFromDpiAwarenessContext(ctx);
+        let name = match a {
+            DPI_AWARENESS_UNAWARE => "unaware",
+            DPI_AWARENESS_SYSTEM_AWARE => "system",
+            DPI_AWARENESS_PER_MONITOR_AWARE => "per-monitor",
+            _ => "unknown",
+        };
+        let pmv2 = AreDpiAwarenessContextsEqual(ctx, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).as_bool();
+        format!("{name}{} (system dpi {})", if pmv2 { " v2" } else { "" }, GetDpiForSystem())
+    }
+}

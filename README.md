@@ -1,0 +1,134 @@
+# ncmd — a modern NirCmd replacement (Rust)
+
+A single static `ncmd.exe` (~1.3 MB, no runtime deps) for Windows 10/11 that covers NirCmd's
+day-to-day commands and fixes the ones that stopped working well on modern Windows.
+
+## What it fixes vs NirCmd
+
+| Problem in NirCmd | ncmd |
+|---|---|
+| Coordinates wrong on high-DPI / mixed-DPI setups | Per-monitor-v2 DPI aware (manifest + runtime), all coordinates are physical pixels |
+| `win activate` often only flashes the taskbar | Foreground-lock workaround (input attach + synthetic Alt) |
+| `win move/setsize` off by ~7 px (invisible Win10/11 borders) | Positions the *visible* frame using DWM extended frame bounds |
+| `win …` hits invisible UWP "ghost" windows | Cloaked windows are skipped |
+| Volume uses the legacy 0–65535 mixer scale | Core Audio, percent, any device, mic side too |
+| `setappvolume` only on the default device | Sessions on **all** active devices; match by exe name or pid |
+| `setdefaultsounddevice` flaky | Same IPolicyConfig API the Sound control panel uses, all three roles |
+| `setbrightness` does nothing on desktop monitors | WMI for laptop panels **and DDC/CI** for external monitors |
+| `monitor off` hangs or turns back on at once | Async broadcast + delay so the key-up of the triggering key doesn't wake it |
+| `standby` hibernates, or does nothing on Modern Standby laptops | Correct `SetSuspendState` call; S0ix machines enter standby through display-off |
+| Clipboard silently fails when another app holds it | Retries |
+| `sendkeypress` limited / layout-dependent | Named keys, media keys, F1–F24, and `type` sends any Unicode (emoji, CJK) |
+
+## Command map
+
+| NirCmd | ncmd |
+|---|---|
+| `setsysvolume 32768` | `ncmd vol set 50` |
+| `changesysvolume 2000` | `ncmd vol change 3` / `ncmd vol change -3` |
+| `mutesysvolume 2` | `ncmd vol mute` (toggle) / `on` / `off` |
+| `mutesysvolume 1 microphone` | `ncmd vol mute on --mic` |
+| `setappvolume spotify.exe 0.4` | `ncmd vol app spotify 40` |
+| `muteappvolume discord.exe 2` | `ncmd vol app-mute discord` |
+| `setdefaultsounddevice "Headphones"` | `ncmd vol default headphones` |
+| — | `ncmd vol devices`, `ncmd vol apps`, `ncmd vol get` |
+| `win activate title "X"` | `ncmd win activate X` (title substring) |
+| `win close class "Notepad"` | `ncmd win close class:Notepad` |
+| `win min process chrome.exe` | `ncmd win min process:chrome --all` |
+| `win settopmost …` | `ncmd win top active on` |
+| `win trans … 200` | `ncmd win opacity active 80` (percent) |
+| `win setsize … x y w h` | `ncmd win set-pos active 0 0 1280 720` |
+| `win center …` | `ncmd win center active` |
+| `win settext …` | `ncmd win set-title active "New title"` |
+| — | `ncmd win list`, `win info`, `win exists`, `win wait`, `win flash`, selector `cursor` |
+| `killprocess chrome.exe` | `ncmd proc kill chrome` (`--tree` for children) |
+| `closeprocess notepad.exe` | `ncmd proc close notepad` |
+| `setprocesspriority obs.exe high` | `ncmd proc priority obs high` |
+| `exec hide cmd /c …` | `ncmd exec --show hidden cmd /c …` |
+| `elevate regedit` | `ncmd exec --elevate regedit` |
+| — | `ncmd exec --wait …` (returns exit code), `proc exists`, `proc wait-close` |
+| `monitor off` / `on` / `low` | `ncmd monitor off` / `on` / `low` |
+| `setbrightness 50` | `ncmd brightness set 50` (`change -10`, `get`, `-m <index>`) |
+| `setdisplay 1920 1080 32 144` | `ncmd set-display 1920x1080 --hz 144` (`-m 1`, `--temp`) |
+| — | `ncmd monitor list`, `ncmd monitor modes` |
+| `lockws` | `ncmd lock` |
+| `standby` / `hibernate` | `ncmd sleep` / `ncmd hibernate` |
+| `exitwin poweroff` / `reboot` / `logoff` | `ncmd shutdown` / `reboot` / `logoff` (`--force`, `--delay 60 --message …`) |
+| `abortshutdown` | `ncmd abort-shutdown` |
+| `screensaver` | `ncmd screensaver` |
+| — | `ncmd keep-awake 3600 --display` |
+| `sendkeypress ctrl+shift+esc` | `ncmd key ctrl+shift+esc` |
+| `sendkey 0xAF press` | `ncmd key volup --repeat 5` |
+| — | `ncmd type "héllo 👋"` |
+| `setcursor 100 200` | `ncmd mouse move 100 200` |
+| `movecursor 10 0` | `ncmd mouse move-by 10 0` |
+| `sendmouse right click` | `ncmd mouse click right` (`--double`, `--at X Y --restore`) |
+| `sendmouse wheel 120` | `ncmd mouse scroll 1` (`hscroll`, fractions OK) |
+| — | `ncmd mouse drag x1 y1 x2 y2`, `mouse down/up`, `mouse pos` |
+| `clipboard set "x"` | `ncmd clip set "x"` (`-` = stdin) |
+| `clipboard readfile f.txt` / `writefile` | `ncmd clip from-file f.txt` / `ncmd clip to-file f.txt` |
+| `clipboard clear` | `ncmd clip clear` |
+| `speak text "hi"` | `ncmd speak "hi" --rate 2` |
+| `infobox "msg" "title"` | `ncmd msgbox "msg" --title title` |
+| `qbox "Sure?" "Q" exitwin poweroff` | `ncmd confirm "Sure?" -- shutdown` |
+| `trayballoon "T" "text" …` | `ncmd notify "T" "text"` (native toast on 10/11) |
+| `beep 750 300` / `stdbeep` | `ncmd beep 750 300` / `ncmd beep --sys warning` |
+| `savescreenshot f.png` | `ncmd screenshot f.png` (`--monitor 1`, `--window active`, `--region x y w h`, `--clipboard`) |
+| — | `ncmd get-pixel [x y]` |
+| `emptybin` | `ncmd empty-bin` |
+| `wait 500` | `ncmd wait 500` |
+| `script file.ncl` | `ncmd script file.txt` |
+| `loop 5 1000 …` | `ncmd repeat 5 --interval 1000 -- key volup` |
+
+### Window selectors
+`active`, `cursor` (window under the mouse), `title:<substr>`, `exact:<full title>`, `class:<name>`,
+`process:<exe>`, `pid:<n>`, `hwnd:<0x..>`. A bare string is a case-insensitive title substring.
+Commands act on the topmost match; add `--all` for every match.
+
+### Scripting
+* `--json` on any list/query command (`vol devices`, `vol apps`, `win list`, `proc list`, `monitor list`, `brightness get`, …).
+* Exit codes: `msgbox` returns the button id (1 OK, 2 Cancel, 6 Yes, 7 No); `win exists`, `proc exists`,
+  `win wait --timeout`, `proc wait-close --timeout` return 0/1; `exec --wait` returns the child's code.
+* `script` files: one command per line, `#` comments, optional leading `ncmd`.
+
+## Logging (for testing / bug reports)
+Every run appends to `%LOCALAPPDATA%\ncmd\ncmd.log` (rotates at 1 MB to `ncmd.log.1`):
+```
+2026-12-11 22:41:07.123 INFO  [4120] ["vol", "set", "30"] -> exit 0 (14 ms)
+2026-12-11 22:41:09.877 ERROR [5532] ["vol", "default", "headphones"] FAILED (9 ms): SetDefaultEndpoint(role 0) failed: ...
+```
+Add `-v` (or set `NCMD_VERBOSE=1`) to also trace every Windows API step, to the console **and** the log:
+```
+ncmd -v vol default headphones
+[debug] audio: candidate 'Speakers (Realtek)' id={0.0.0.00000000}.{...}
+[debug] audio: matched 'Headphones (USB)' for query 'headphones'
+[debug] audio: SetDefaultEndpoint(role 0) -> HRESULT(0x00000000)
+```
+| Command | |
+|---|---|
+| `ncmd log show [-n 200]` | last N log lines, so you can paste them |
+| `ncmd log path` / `log open` / `log clear` | |
+| `ncmd diag` | OS build, DPI mode, monitors, brightness sources, audio devices, Modern Standby. Put this at the top of a bug report |
+
+`NCMD_LOG_FILE=<path>` redirects the log; `NCMD_NO_LOG=1` turns it off. Panics are logged too.
+Bad arguments are logged as errors, so typos from hotkey tools (AutoHotkey, etc.) show up as well.
+
+## Notes / caveats
+* Keyboard/mouse input can't reach elevated windows unless `ncmd` itself runs elevated (UIPI).
+  The error message says so.
+* DDC/CI brightness needs DDC/CI enabled in the monitor's OSD; some monitors are slow (~100 ms per call).
+* `vol default` and `vol app` use undocumented-but-stable Windows APIs (same as EarTrumpet, SoundSwitch, NirCmd).
+* `vol app …` only sees apps that have opened an audio stream.
+
+## Building
+On Windows (MSVC or GNU toolchain):
+```
+cargo build --release
+```
+Cross-compiling from Linux (CachyOS/Arch):
+```
+sudo pacman -S mingw-w64-gcc
+rustup target add x86_64-pc-windows-gnu
+cargo build --release --target x86_64-pc-windows-gnu
+```
+(`cargo zigbuild --target x86_64-pc-windows-gnu` also works without mingw.)

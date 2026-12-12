@@ -1,0 +1,452 @@
+use std::mem::size_of;
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+use windows::Win32::Devices::Display::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Variant::*;
+use windows::Win32::System::Wmi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{BOOL, BSTR, PCWSTR, w};
+
+use crate::util::{from_wide, sleep_ms};
+
+// ---------------------------------------------------------------- monitor power
+
+pub enum MonPower {
+    Off,
+    Low,
+    On,
+}
+
+/// PostMessage (not SendMessage) to HWND_BROADCAST: NirCmd's synchronous broadcast can hang on a
+/// non-responsive window or get undone instantly by the trailing key-up of the command that ran it.
+pub fn monitor_power(state: MonPower, delay_ms: u64) -> Result<()> {
+    sleep_ms(delay_ms);
+    let lp = match state {
+        MonPower::Off => 2,
+        MonPower::Low => 1,
+        MonPower::On => {
+            // -1 alone is ignored on modern Windows; a zero-distance mouse input wakes the display.
+            let mi = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: MOUSEEVENTF_MOVE, time: 0, dwExtraInfo: 0 },
+                },
+            };
+            unsafe { SendInput(&[mi], size_of::<INPUT>() as i32) };
+            -1
+        }
+    };
+    debug!("display: PostMessage(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, {lp}) after {delay_ms} ms delay");
+    unsafe {
+        PostMessageW(Some(HWND_BROADCAST), WM_SYSCOMMAND, WPARAM(SC_MONITORPOWER as usize), LPARAM(lp))?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- monitor enumeration
+
+#[derive(Serialize)]
+pub struct MonitorInfo {
+    pub index: usize,
+    pub device: String,
+    pub primary: bool,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub refresh_hz: u32,
+    pub bits: u32,
+    #[serde(skip)]
+    pub hmon: isize,
+}
+
+fn hmonitors() -> Vec<HMONITOR> {
+    unsafe extern "system" fn cb(m: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
+        unsafe { (*(l.0 as *mut Vec<HMONITOR>)).push(m) };
+        BOOL(1)
+    }
+    let mut v: Vec<HMONITOR> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut v as *mut _ as isize));
+    }
+    v
+}
+
+fn current_mode(device: &[u16]) -> DEVMODEW {
+    let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    unsafe {
+        let _ = EnumDisplaySettingsW(PCWSTR(device.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm);
+    }
+    dm
+}
+
+pub fn monitors() -> Vec<MonitorInfo> {
+    hmonitors()
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let mut mi = MONITORINFOEXW::default();
+            mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            unsafe {
+                let _ = GetMonitorInfoW(m, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO);
+            }
+            let r = mi.monitorInfo.rcMonitor;
+            let dm = current_mode(&mi.szDevice);
+            MonitorInfo {
+                index: i,
+                device: from_wide(&mi.szDevice),
+                primary: mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+                x: r.left,
+                y: r.top,
+                width: r.right - r.left,
+                height: r.bottom - r.top,
+                refresh_hz: dm.dmDisplayFrequency,
+                bits: dm.dmBitsPerPel,
+                hmon: m.0 as isize,
+            }
+        })
+        .collect()
+}
+
+fn monitor(index: Option<usize>) -> Result<MonitorInfo> {
+    let mut all = monitors();
+    match index {
+        None => all.into_iter().find(|m| m.primary).context("no primary monitor"),
+        Some(i) if i < all.len() => Ok(all.swap_remove(i)),
+        Some(i) => bail!("monitor {i} does not exist ({} found)", all.len()),
+    }
+}
+
+// ---------------------------------------------------------------- resolution / refresh
+
+#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Mode {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+    pub bits: u32,
+}
+
+pub fn modes(index: Option<usize>) -> Result<Vec<Mode>> {
+    let m = monitor(index)?;
+    let dev = crate::util::h(&m.device);
+    let mut out = Vec::new();
+    let mut i = 0;
+    loop {
+        let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+        if !unsafe { EnumDisplaySettingsW(PCWSTR(dev.as_ptr()), ENUM_DISPLAY_SETTINGS_MODE(i), &mut dm) }.as_bool() {
+            break;
+        }
+        out.push(Mode { width: dm.dmPelsWidth, height: dm.dmPelsHeight, refresh_hz: dm.dmDisplayFrequency, bits: dm.dmBitsPerPel });
+        i += 1;
+    }
+    out.sort();
+    out.dedup();
+    out.reverse();
+    Ok(out)
+}
+
+pub struct SetDisplay {
+    pub monitor: Option<usize>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub hz: Option<u32>,
+    pub bits: Option<u32>,
+    pub temporary: bool,
+}
+
+pub fn set_display(s: &SetDisplay) -> Result<()> {
+    let m = monitor(s.monitor)?;
+    let dev = crate::util::h(&m.device);
+    let mut dm = current_mode(&dev);
+    let mut fields = DEVMODE_FIELD_FLAGS(0);
+    if let (Some(wd), Some(ht)) = (s.width, s.height) {
+        dm.dmPelsWidth = wd;
+        dm.dmPelsHeight = ht;
+        fields |= DM_PELSWIDTH | DM_PELSHEIGHT;
+    }
+    if let Some(hz) = s.hz {
+        dm.dmDisplayFrequency = hz;
+        fields |= DM_DISPLAYFREQUENCY;
+    }
+    if let Some(b) = s.bits {
+        dm.dmBitsPerPel = b;
+        fields |= DM_BITSPERPEL;
+    }
+    if fields.0 == 0 {
+        bail!("nothing to change");
+    }
+    dm.dmFields = fields;
+    let flags = if s.temporary { CDS_TYPE(0) } else { CDS_UPDATEREGISTRY };
+    let r = unsafe {
+        debug!(
+            "display: {} request {}x{} @{}Hz {}bpp fields=0x{:x} temp={}",
+            m.device, dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency, dm.dmBitsPerPel, dm.dmFields.0, s.temporary
+        );
+        let t = ChangeDisplaySettingsExW(PCWSTR(dev.as_ptr()), Some(&dm), None, flags | CDS_TEST, None);
+        debug!("display: CDS_TEST -> {}", t.0);
+        if t != DISP_CHANGE_SUCCESSFUL {
+            bail!("mode not supported by {} (code {})", m.device, t.0);
+        }
+        ChangeDisplaySettingsExW(PCWSTR(dev.as_ptr()), Some(&dm), None, flags, None)
+    };
+    match r {
+        DISP_CHANGE_SUCCESSFUL => Ok(()),
+        DISP_CHANGE_RESTART => {
+            eprintln!("note: a restart is required for this change");
+            Ok(())
+        }
+        e => bail!("ChangeDisplaySettingsEx failed (code {})", e.0),
+    }
+}
+
+// ---------------------------------------------------------------- brightness
+// Laptop panels: WMI WmiMonitorBrightnessMethods. External monitors: DDC/CI via dxva2.
+// NirCmd only does the WMI path, so `setbrightness` does nothing on desktop monitors.
+
+fn wmi() -> Result<IWbemServices> {
+    unsafe {
+        let _ = CoInitializeSecurity(
+            None,
+            -1,
+            None,
+            None,
+            RPC_C_AUTHN_LEVEL_DEFAULT,
+            RPC_C_IMP_LEVEL_IMPERSONATE,
+            None,
+            EOAC_NONE,
+            None,
+        );
+        let loc: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| anyhow::anyhow!("WMI: CoCreateInstance(WbemLocator): {e}"))?;
+        let svc = loc
+            .ConnectServer(&BSTR::from("ROOT\\WMI"), &BSTR::new(), &BSTR::new(), &BSTR::new(), 0, &BSTR::new(), None)
+            .map_err(|e| anyhow::anyhow!("WMI: ConnectServer(ROOT\\WMI): {e}"))?;
+        debug!("wmi: connected to ROOT\\WMI");
+        Ok(svc)
+    }
+}
+
+fn wmi_query(svc: &IWbemServices, q: &str) -> Result<Vec<IWbemClassObject>> {
+    let mut out = Vec::new();
+    unsafe {
+        let en = svc.ExecQuery(
+            &BSTR::from("WQL"),
+            &BSTR::from(q),
+            WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+            None,
+        )
+        .map_err(|e| anyhow::anyhow!("WMI query '{q}': {e}"))?;
+        loop {
+            let mut row = [None; 1];
+            let mut n = 0u32;
+            let _ = en.Next(WBEM_INFINITE, &mut row, &mut n);
+            match (n, row[0].take()) {
+                (1, Some(o)) => out.push(o),
+                _ => break,
+            }
+        }
+    }
+    debug!("wmi: '{q}' -> {} row(s)", out.len());
+    Ok(out)
+}
+
+fn var_i32(x: i32) -> VARIANT {
+    let mut v = VARIANT::default();
+    unsafe {
+        (*v.Anonymous.Anonymous).vt = VT_I4;
+        (*v.Anonymous.Anonymous).Anonymous.lVal = x;
+    }
+    v
+}
+
+fn var_u8(x: u8) -> VARIANT {
+    let mut v = VARIANT::default();
+    unsafe {
+        (*v.Anonymous.Anonymous).vt = VT_UI1;
+        (*v.Anonymous.Anonymous).Anonymous.bVal = x;
+    }
+    v
+}
+
+fn wmi_get_brightness() -> Option<u32> {
+    let r = (|| -> Result<Option<u32>> {
+        let svc = wmi()?;
+        let rows = wmi_query(&svc, "SELECT CurrentBrightness FROM WmiMonitorBrightness")?;
+        let Some(o) = rows.first() else { return Ok(None) };
+        let mut v = VARIANT::default();
+        unsafe {
+            o.Get(w!("CurrentBrightness"), 0, &mut v, None, None)
+                .map_err(|e| anyhow::anyhow!("Get(CurrentBrightness): {e}"))?;
+            let vt = (*v.Anonymous.Anonymous).vt;
+            let r = VariantToInt32(&v).map_err(|e| anyhow::anyhow!("VariantToInt32 (vt={}): {e}", vt.0));
+            let _ = VariantClear(&mut v);
+            Ok(Some(r? as u32))
+        }
+    })();
+    match r {
+        Ok(v) => {
+            debug!("wmi: CurrentBrightness = {v:?}");
+            v
+        }
+        Err(e) => {
+            debug!("wmi: brightness read failed: {e:#}");
+            None
+        }
+    }
+}
+
+fn wmi_set_brightness(pct: u32) -> Result<usize> {
+    let svc = wmi()?;
+    let rows = wmi_query(&svc, "SELECT * FROM WmiMonitorBrightnessMethods")?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    unsafe {
+        let mut cls = None;
+        svc.GetObject(&BSTR::from("WmiMonitorBrightnessMethods"), WBEM_GENERIC_FLAG_TYPE(0), None, Some(&mut cls), None)?;
+        let cls = cls.context("WmiMonitorBrightnessMethods class")?;
+        let mut in_sig = None;
+        cls.GetMethod(w!("WmiSetBrightness"), 0, &mut in_sig, std::ptr::null_mut())?;
+        let in_sig = in_sig.context("WmiSetBrightness signature")?;
+        let mut n = 0;
+        for inst in rows {
+            let mut path = VARIANT::default();
+            inst.Get(w!("__PATH"), 0, &mut path, None, None)?;
+            if (*path.Anonymous.Anonymous).vt != VT_BSTR {
+                bail!("WMI returned no __PATH");
+            }
+            let p = (*(*path.Anonymous.Anonymous).Anonymous.bstrVal).clone();
+            let _ = VariantClear(&mut path);
+            let path = p;
+            let args = in_sig.SpawnInstance(0)?;
+            args.Put(w!("Timeout"), 0, &var_i32(1), 0)?;
+            args.Put(w!("Brightness"), 0, &var_u8(pct.min(100) as u8), 0)?;
+            debug!("wmi: ExecMethod WmiSetBrightness({pct}) on {path}");
+            svc.ExecMethod(&path, &BSTR::from("WmiSetBrightness"), WBEM_GENERIC_FLAG_TYPE(0), None, &args, None, None)
+                .map_err(|e| anyhow::anyhow!("WMI ExecMethod(WmiSetBrightness): {e}"))?;
+            n += 1;
+        }
+        Ok(n)
+    }
+}
+
+struct Physical(Vec<PHYSICAL_MONITOR>);
+impl Drop for Physical {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            unsafe {
+                let _ = DestroyPhysicalMonitors(&self.0);
+            }
+        }
+    }
+}
+
+fn physical(hmon: HMONITOR) -> Physical {
+    unsafe {
+        let mut n = 0u32;
+        if let Err(e) = GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut n) {
+            debug!("ddc: GetNumberOfPhysicalMonitorsFromHMONITOR(0x{:x}) failed: {e}", hmon.0 as usize);
+            return Physical(vec![]);
+        }
+        let mut v = vec![PHYSICAL_MONITOR::default(); n as usize];
+        if n == 0 || GetPhysicalMonitorsFromHMONITOR(hmon, &mut v).is_err() {
+            debug!("ddc: no physical monitors for hmon 0x{:x} (n={n})", hmon.0 as usize);
+            return Physical(vec![]);
+        }
+        for pm in &v {
+            debug!("ddc: physical monitor '{}'", from_wide(&{ pm.szPhysicalMonitorDescription }));
+        }
+        Physical(v)
+    }
+}
+
+fn ddc_targets(index: Option<usize>) -> Result<Vec<HMONITOR>> {
+    let all = monitors();
+    Ok(match index {
+        None => all.iter().map(|m| HMONITOR(m.hmon as *mut _)).collect(),
+        Some(i) => vec![HMONITOR(monitor(Some(i))?.hmon as *mut _)],
+    })
+}
+
+#[derive(Serialize)]
+pub struct Brightness {
+    pub source: String,
+    pub percent: u32,
+}
+
+pub fn get_brightness(index: Option<usize>) -> Result<Vec<Brightness>> {
+    let mut out = Vec::new();
+    if index.is_none()
+        && let Some(b) = wmi_get_brightness()
+    {
+        out.push(Brightness { source: "internal (WMI)".into(), percent: b });
+    }
+    for (i, hm) in ddc_targets(index)?.into_iter().enumerate() {
+        for pm in &physical(hm).0 {
+            let (mut lo, mut cur, mut hi) = (0u32, 0u32, 0u32);
+            let ok = unsafe { GetMonitorBrightness(pm.hPhysicalMonitor, &mut lo, &mut cur, &mut hi) };
+            debug!(
+                "ddc: GetMonitorBrightness -> ok={ok} min={lo} cur={cur} max={hi}{}",
+                if ok == 0 { format!(" err={}", windows::core::Error::from_win32()) } else { String::new() }
+            );
+            if ok != 0 && hi > lo {
+                out.push(Brightness {
+                    source: format!("monitor {} (DDC/CI) {}", index.unwrap_or(i), from_wide(&{ pm.szPhysicalMonitorDescription })),
+                    percent: (cur - lo) * 100 / (hi - lo),
+                });
+            }
+        }
+    }
+    if out.is_empty() {
+        bail!("no brightness-controllable display (laptop panel via WMI or monitor with DDC/CI enabled)");
+    }
+    Ok(out)
+}
+
+/// `relative`: pct is a delta. Returns number of displays changed.
+pub fn set_brightness(index: Option<usize>, pct: i32, relative: bool) -> Result<usize> {
+    let mut n = 0;
+    if index.is_none() {
+        let target = if relative { wmi_get_brightness().map(|c| c as i32 + pct) } else { Some(pct) };
+        if let Some(t) = target {
+            match wmi_set_brightness(t.clamp(0, 100) as u32) {
+                Ok(k) => {
+                    debug!("brightness: WMI set {t}% on {k} panel(s)");
+                    n += k
+                }
+                Err(e) => warn!("brightness: WMI set failed: {e:#}"),
+            }
+        }
+    }
+    for hm in ddc_targets(index)? {
+        for pm in &physical(hm).0 {
+            unsafe {
+                let (mut lo, mut cur, mut hi) = (0u32, 0u32, 0u32);
+                if GetMonitorBrightness(pm.hPhysicalMonitor, &mut lo, &mut cur, &mut hi) == 0 || hi <= lo {
+                    debug!("ddc: monitor does not answer DDC/CI brightness: {}", windows::core::Error::from_win32());
+                    continue;
+                }
+                let cur_pct = ((cur - lo) * 100 / (hi - lo)) as i32;
+                let t = if relative { cur_pct + pct } else { pct }.clamp(0, 100) as u32;
+                let raw = lo + t * (hi - lo) / 100;
+                let ok = SetMonitorBrightness(pm.hPhysicalMonitor, raw);
+                debug!("ddc: SetMonitorBrightness {cur_pct}% -> {t}% (raw {raw}) ok={ok}");
+                if ok != 0 {
+                    n += 1;
+                } else {
+                    warn!("ddc: SetMonitorBrightness failed: {}", windows::core::Error::from_win32());
+                }
+            }
+        }
+    }
+    if n == 0 {
+        bail!("no brightness-controllable display found");
+    }
+    Ok(n)
+}

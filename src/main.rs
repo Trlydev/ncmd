@@ -1,0 +1,1155 @@
+#![doc = "ncmd — a modern NirCmd replacement for Windows."]
+
+#[macro_use]
+mod log;
+mod audio;
+mod com;
+mod display;
+mod input;
+mod misc;
+mod power;
+mod process;
+mod util;
+mod window;
+
+use std::io::Read;
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use util::{Toggle, print_json};
+
+#[derive(Parser)]
+#[command(
+    name = "ncmd",
+    version,
+    about = "A modern NirCmd replacement for Windows",
+    after_help = "Window selectors: active | cursor | title:<text> | exact:<title> | class:<name> | \
+                  process:<exe> | pid:<n> | hwnd:<0x..> | <text> (= title substring)\n\
+                  Exit code: 0 ok, 1 error; `msgbox`/`proc exists`/`win exists` use it as a result.",
+    allow_negative_numbers = true
+)]
+struct Cli {
+    /// JSON output for list/query commands
+    #[arg(long, global = true)]
+    json: bool,
+    /// Trace every Windows API step to stderr and the log file (or set NCMD_VERBOSE=1)
+    #[arg(short, long, global = true)]
+    verbose: bool,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// System / device / per-app volume (replaces setsysvolume, mutesysvolume, setappvolume, setdefaultsounddevice …)
+    #[command(subcommand, visible_alias = "audio")]
+    Vol(VolCmd),
+    /// Window control (replaces `win …`)
+    #[command(subcommand)]
+    Win(WinCmd),
+    /// Process control (replaces killprocess, closeprocess, setprocesspriority)
+    #[command(subcommand, visible_alias = "process")]
+    Proc(ProcCmd),
+    /// Run a program, document or URL (replaces exec, exec2, elevate)
+    #[command(allow_hyphen_values = true)]
+    Exec(ExecArgs),
+    /// Monitor power, list, modes (replaces `monitor off/on/low`)
+    #[command(subcommand)]
+    Monitor(MonitorCmd),
+    /// Brightness for laptop panels (WMI) AND external monitors (DDC/CI)
+    #[command(subcommand)]
+    Brightness(BrightnessCmd),
+    /// Change resolution / refresh rate / bit depth (replaces setdisplay)
+    SetDisplay(SetDisplayArgs),
+    /// Lock the workstation
+    Lock,
+    /// Sleep (handles Modern Standby machines)
+    Sleep {
+        #[arg(long)]
+        force: bool,
+    },
+    /// Hibernate
+    Hibernate {
+        #[arg(long)]
+        force: bool,
+    },
+    /// Shut down and power off (replaces exitwin poweroff)
+    Shutdown(ExitArgs),
+    /// Reboot (replaces exitwin reboot)
+    Reboot(ExitArgs),
+    /// Log off (replaces exitwin logoff)
+    Logoff {
+        #[arg(long)]
+        force: bool,
+    },
+    /// Abort a pending delayed shutdown/reboot
+    AbortShutdown,
+    /// Start the screensaver
+    Screensaver,
+    /// Keep the PC (and optionally the display) awake. 0 = until killed
+    KeepAwake {
+        #[arg(default_value_t = 0)]
+        seconds: u64,
+        #[arg(long)]
+        display: bool,
+    },
+    /// Press key combos: `ncmd key ctrl+shift+esc`, `ncmd key win+d`, `ncmd key volup --repeat 5`
+    Key(KeyArgs),
+    /// Type Unicode text into the focused window
+    Type {
+        text: String,
+        /// Delay between characters (ms)
+        #[arg(long, default_value_t = 0)]
+        delay: u64,
+    },
+    /// Mouse control (replaces setcursor, movecursor, sendmouse)
+    #[command(subcommand)]
+    Mouse(MouseCmd),
+    /// Clipboard (replaces clipboard set/readfile/writefile/clear)
+    #[command(subcommand)]
+    Clip(ClipCmd),
+    /// Text to speech (SAPI)
+    Speak {
+        text: String,
+        /// -10..10
+        #[arg(long, default_value_t = 0)]
+        rate: i32,
+        /// 0..100
+        #[arg(long, default_value_t = 100)]
+        volume: u16,
+        /// Treat text as SAPI XML
+        #[arg(long)]
+        xml: bool,
+    },
+    /// Message box; exit code = button (1 ok, 2 cancel, 6 yes, 7 no …) (replaces infobox, qbox)
+    Msgbox(MsgboxArgs),
+    /// Ask yes/no; on Yes run the ncmd command after `--` (replaces qbox/qboxcom)
+    Confirm {
+        text: String,
+        #[arg(long, default_value = "ncmd")]
+        title: String,
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
+    /// Show a notification/toast (replaces trayballoon)
+    Notify {
+        title: String,
+        text: String,
+        #[arg(long, value_enum, default_value = "info")]
+        icon: misc::Icon,
+        /// How long the tray icon stays (ms)
+        #[arg(long, default_value_t = 6000)]
+        timeout: u64,
+    },
+    /// Beep: `ncmd beep 750 300`, or a system sound: `ncmd beep --sys warning`
+    Beep {
+        #[arg(default_value_t = 750)]
+        freq: u32,
+        #[arg(default_value_t = 200)]
+        ms: u32,
+        #[arg(long, value_enum)]
+        sys: Option<misc::SysSound>,
+    },
+    /// Screenshot to PNG and/or clipboard (replaces savescreenshot*)
+    Screenshot(ShotArgs),
+    /// Print the color of a screen pixel (default: under the cursor)
+    GetPixel { x: Option<i32>, y: Option<i32> },
+    /// Empty the recycle bin
+    EmptyBin { drive: Option<String> },
+    /// Sleep for N milliseconds
+    Wait { ms: u64 },
+    /// Run ncmd commands from a file (one per line, # comments). `-` = stdin
+    Script { file: String },
+    /// Show / locate / clear the log file (%LOCALAPPDATA%\\ncmd\\ncmd.log)
+    #[command(subcommand)]
+    Log(LogCmd),
+    /// Print OS version, monitors, audio devices and DPI info (paste this into bug reports)
+    Diag,
+    /// Repeat an ncmd command: `ncmd repeat 5 --interval 1000 -- key volup`  (0 = forever)
+    Repeat {
+        count: u64,
+        #[arg(long, default_value_t = 0)]
+        interval: u64,
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
+}
+
+// ------------------------------------------------------------------ vol
+
+#[derive(Args)]
+struct Dev {
+    /// Device name substring or id (default: current default device)
+    #[arg(long, short)]
+    device: Option<String>,
+    /// Operate on the recording (microphone) side
+    #[arg(long, short)]
+    mic: bool,
+}
+
+#[derive(Subcommand)]
+enum VolCmd {
+    /// Print volume and mute state
+    Get(Dev),
+    /// Set volume in percent: `ncmd vol set 35`
+    Set {
+        percent: f32,
+        #[command(flatten)]
+        dev: Dev,
+    },
+    /// Change volume by percent: `ncmd vol change -5`
+    #[command(allow_negative_numbers = true)]
+    Change {
+        delta: f32,
+        #[command(flatten)]
+        dev: Dev,
+    },
+    /// Mute on/off/toggle (default toggle)
+    Mute {
+        #[arg(value_enum, default_value = "toggle")]
+        state: Toggle,
+        #[command(flatten)]
+        dev: Dev,
+    },
+    /// List playback & recording devices
+    Devices,
+    /// Set the default device (all roles unless --role)
+    Default {
+        name: String,
+        #[arg(long, short)]
+        mic: bool,
+        #[arg(long, value_enum)]
+        role: Option<Role>,
+    },
+    /// List per-application audio sessions
+    Apps {
+        #[arg(long, short)]
+        mic: bool,
+    },
+    /// Per-app volume: `ncmd vol app spotify 40`, `ncmd vol app chrome -10 --relative`
+    #[command(allow_negative_numbers = true)]
+    App {
+        /// Process name (with or without .exe), pid, or "system"
+        process: String,
+        percent: f32,
+        #[arg(long, short)]
+        relative: bool,
+        #[arg(long, short)]
+        mic: bool,
+    },
+    /// Per-app mute: `ncmd vol app-mute discord toggle`
+    AppMute {
+        process: String,
+        #[arg(value_enum, default_value = "toggle")]
+        state: Toggle,
+        #[arg(long, short)]
+        mic: bool,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Role {
+    Console,
+    Multimedia,
+    Communications,
+}
+
+// ------------------------------------------------------------------ win
+
+#[derive(Args, Clone)]
+struct Target {
+    /// Window selector (see --help footer)
+    target: String,
+    /// Apply to every matching window, not just the topmost
+    #[arg(long, short)]
+    all: bool,
+}
+
+#[derive(Subcommand)]
+enum WinCmd {
+    /// List windows
+    List {
+        /// Include hidden windows
+        #[arg(long)]
+        hidden: bool,
+    },
+    /// Show details for a window
+    Info(Target),
+    /// Exit 0 if a matching window exists, 1 otherwise
+    Exists(Target),
+    /// Bring to front and focus (works around foreground-lock)
+    Activate(Target),
+    /// Politely close (WM_CLOSE)
+    Close(Target),
+    /// Kill the owning process
+    Kill(Target),
+    Min(Target),
+    Max(Target),
+    Restore(Target),
+    Hide(Target),
+    Show(Target),
+    /// Flash the taskbar button
+    Flash {
+        #[command(flatten)]
+        t: Target,
+        #[arg(long, default_value_t = 5)]
+        count: u32,
+    },
+    /// Always-on-top on/off/toggle
+    Top {
+        #[command(flatten)]
+        t: Target,
+        #[arg(value_enum, default_value = "toggle")]
+        state: Toggle,
+    },
+    /// Opacity in percent (100 = opaque)
+    #[command(allow_negative_numbers = true)]
+    Opacity {
+        #[command(flatten)]
+        t: Target,
+        percent: u8,
+    },
+    /// Move visible frame to x,y (border-corrected)
+    #[command(allow_negative_numbers = true)]
+    Move {
+        #[command(flatten)]
+        t: Target,
+        x: i32,
+        y: i32,
+    },
+    /// Resize visible frame
+    #[command(allow_negative_numbers = true)]
+    Resize {
+        #[command(flatten)]
+        t: Target,
+        width: i32,
+        height: i32,
+    },
+    /// Move + resize
+    #[command(allow_negative_numbers = true)]
+    SetPos {
+        #[command(flatten)]
+        t: Target,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+    /// Center on its monitor's work area
+    Center(Target),
+    /// Change the title text
+    SetTitle {
+        #[command(flatten)]
+        t: Target,
+        title: String,
+    },
+    /// Wait until a matching window appears (exit 1 on timeout)
+    Wait {
+        #[command(flatten)]
+        t: Target,
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
+}
+
+// ------------------------------------------------------------------ proc / exec
+
+#[derive(Subcommand)]
+enum ProcCmd {
+    /// List processes (optional name filter)
+    List { filter: Option<String> },
+    /// Kill by name or pid
+    Kill {
+        targets: Vec<String>,
+        /// Also kill child processes
+        #[arg(long)]
+        tree: bool,
+    },
+    /// Close the process' windows politely (WM_CLOSE) — like NirCmd closeprocess
+    Close { target: String },
+    /// Set priority class
+    Priority {
+        target: String,
+        #[arg(value_enum)]
+        level: process::Priority,
+    },
+    /// Exit 0 if running, 1 if not
+    Exists { target: String },
+    /// Wait until the process exits (exit 1 on timeout)
+    WaitClose {
+        target: String,
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
+}
+
+#[derive(Args)]
+struct ExecArgs {
+    /// Window state
+    #[arg(long, value_enum, default_value = "normal")]
+    show: process::Show,
+    /// Run elevated (UAC prompt)
+    #[arg(long)]
+    elevate: bool,
+    /// Wait for exit and return its exit code
+    #[arg(long)]
+    wait: bool,
+    /// Working directory
+    #[arg(long)]
+    cwd: Option<String>,
+    program: String,
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    args: Vec<String>,
+}
+
+// ------------------------------------------------------------------ display / power
+
+#[derive(Subcommand)]
+enum MonitorCmd {
+    /// Turn displays off (delay avoids the triggering keypress waking them)
+    Off {
+        #[arg(long, default_value_t = 500)]
+        delay: u64,
+    },
+    /// Low-power mode
+    Low {
+        #[arg(long, default_value_t = 500)]
+        delay: u64,
+    },
+    /// Wake displays
+    On,
+    /// List monitors with index, position and mode
+    List,
+    /// List supported modes for a monitor
+    Modes {
+        #[arg(long, short)]
+        monitor: Option<usize>,
+    },
+}
+
+#[derive(Subcommand)]
+enum BrightnessCmd {
+    Get {
+        #[arg(long, short)]
+        monitor: Option<usize>,
+    },
+    /// Set 0-100
+    #[command(allow_negative_numbers = true)]
+    Set {
+        percent: i32,
+        #[arg(long, short)]
+        monitor: Option<usize>,
+    },
+    /// Change by delta: `ncmd brightness change -10`
+    #[command(allow_negative_numbers = true)]
+    Change {
+        delta: i32,
+        #[arg(long, short)]
+        monitor: Option<usize>,
+    },
+}
+
+#[derive(Args)]
+struct SetDisplayArgs {
+    /// e.g. 2560x1440 (optional if only changing refresh)
+    resolution: Option<String>,
+    #[arg(long)]
+    hz: Option<u32>,
+    #[arg(long)]
+    bits: Option<u32>,
+    /// Monitor index from `ncmd monitor list` (default primary)
+    #[arg(long, short)]
+    monitor: Option<usize>,
+    /// Don't persist to registry
+    #[arg(long)]
+    temp: bool,
+}
+
+#[derive(Args)]
+struct ExitArgs {
+    /// Force-close apps (may lose unsaved work)
+    #[arg(long)]
+    force: bool,
+    /// Delay in seconds (shows the Windows countdown; cancel with abort-shutdown)
+    #[arg(long, default_value_t = 0)]
+    delay: u32,
+    #[arg(long)]
+    message: Option<String>,
+}
+
+// ------------------------------------------------------------------ input
+
+#[derive(Args)]
+struct KeyArgs {
+    /// One or more combos pressed in sequence
+    #[arg(required = true)]
+    combos: Vec<String>,
+    /// Only press down
+    #[arg(long, conflicts_with = "up")]
+    down: bool,
+    /// Only release
+    #[arg(long)]
+    up: bool,
+    /// Hold duration (ms)
+    #[arg(long, default_value_t = 0)]
+    hold: u64,
+    /// Repeat the whole sequence N times
+    #[arg(long, default_value_t = 1)]
+    repeat: u32,
+    /// Delay between combos (ms)
+    #[arg(long, default_value_t = 30)]
+    delay: u64,
+}
+
+#[derive(Subcommand)]
+enum MouseCmd {
+    /// Print cursor position
+    Pos,
+    /// Absolute move (physical pixels, virtual desktop)
+    #[command(allow_negative_numbers = true)]
+    Move { x: i32, y: i32 },
+    /// Relative move
+    #[command(allow_negative_numbers = true)]
+    MoveBy { dx: i32, dy: i32 },
+    /// Click: `ncmd mouse click right --at 100 200`
+    #[command(allow_negative_numbers = true)]
+    Click {
+        #[arg(value_enum, default_value = "left")]
+        button: input::Button,
+        #[arg(long)]
+        double: bool,
+        #[arg(long, num_args = 2, value_names = ["X", "Y"])]
+        at: Option<Vec<i32>>,
+        /// Put the cursor back afterwards
+        #[arg(long)]
+        restore: bool,
+    },
+    Down {
+        #[arg(value_enum, default_value = "left")]
+        button: input::Button,
+    },
+    Up {
+        #[arg(value_enum, default_value = "left")]
+        button: input::Button,
+    },
+    /// Wheel notches (+up / -down), fractions allowed
+    #[command(allow_negative_numbers = true)]
+    Scroll { notches: f32 },
+    /// Horizontal wheel (+right / -left)
+    #[command(allow_negative_numbers = true)]
+    Hscroll { notches: f32 },
+    /// Drag from (x1,y1) to (x2,y2)
+    #[command(allow_negative_numbers = true)]
+    Drag {
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        #[arg(long, value_enum, default_value = "left")]
+        button: input::Button,
+        #[arg(long, default_value_t = 200)]
+        duration: u64,
+    },
+}
+
+// ------------------------------------------------------------------ misc
+
+#[derive(Subcommand)]
+enum LogCmd {
+    /// Print the last N lines (default 60)
+    Show {
+        #[arg(short = 'n', long, default_value_t = 60)]
+        lines: usize,
+    },
+    /// Print the log file path
+    Path,
+    /// Open the log in the default editor
+    Open,
+    /// Delete the log
+    Clear,
+}
+
+#[derive(Subcommand)]
+enum ClipCmd {
+    /// Print clipboard text
+    Get,
+    /// Set clipboard text (`-` reads stdin)
+    Set { text: String },
+    /// Copy a text file's contents to the clipboard
+    FromFile { path: String },
+    /// Write clipboard text to a file
+    ToFile { path: String },
+    Clear,
+}
+
+#[derive(Args)]
+struct MsgboxArgs {
+    text: String,
+    #[arg(long, default_value = "ncmd")]
+    title: String,
+    #[arg(long, value_enum, default_value = "info")]
+    icon: misc::Icon,
+    #[arg(long, value_enum, default_value = "ok")]
+    buttons: misc::Buttons,
+    #[arg(long)]
+    topmost: bool,
+}
+
+#[derive(Args)]
+struct ShotArgs {
+    /// Output PNG path (omit with --clipboard)
+    file: Option<String>,
+    /// Copy to clipboard
+    #[arg(long, short)]
+    clipboard: bool,
+    /// Region x y w h
+    #[arg(long, num_args = 4, value_names = ["X", "Y", "W", "H"], allow_negative_numbers = true)]
+    region: Option<Vec<i32>>,
+    /// Monitor index
+    #[arg(long, short)]
+    monitor: Option<usize>,
+    /// Window selector (captures its visible frame)
+    #[arg(long, short)]
+    window: Option<String>,
+    /// Delay before capture (ms)
+    #[arg(long, default_value_t = 0)]
+    delay: u64,
+}
+
+// ------------------------------------------------------------------ dispatch
+
+fn targets(t: &Target, hidden: bool) -> Result<Vec<windows::Win32::Foundation::HWND>> {
+    let sel = window::parse_sel(&t.target)?;
+    let mut v = window::resolve(&sel, hidden)?;
+    if !t.all {
+        v.truncate(1);
+    }
+    Ok(v)
+}
+
+fn each(t: &Target, f: impl Fn(windows::Win32::Foundation::HWND) -> Result<()>) -> Result<i32> {
+    for w in targets(t, false)? {
+        f(w)?;
+    }
+    Ok(0)
+}
+
+fn read_input(src: &str) -> Result<String> {
+    if src == "-" {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s)?;
+        Ok(s)
+    } else {
+        std::fs::read_to_string(src).with_context(|| format!("read {src}"))
+    }
+}
+
+pub fn run_args(args: &[String], json: bool) -> Result<i32> {
+    debug!("nested command: {args:?}");
+    let cli = Cli::try_parse_from(std::iter::once("ncmd".to_string()).chain(args.iter().cloned()))?;
+    let r = dispatch(cli.cmd, json || cli.json);
+    match &r {
+        Ok(c) => debug!("nested command {args:?} -> exit {c}"),
+        Err(e) => error!("nested command {args:?} failed: {e:#}"),
+    }
+    r
+}
+
+fn dispatch(cmd: Cmd, json: bool) -> Result<i32> {
+    match cmd {
+        Cmd::Vol(v) => match v {
+            VolCmd::Get(d) => {
+                let s = audio::get(d.mic, d.device.as_deref())?;
+                if json {
+                    print_json(&s)
+                } else {
+                    println!("{}% {}({})", s.volume, if s.muted { "muted " } else { "" }, s.device)
+                }
+            }
+            VolCmd::Set { percent, dev } => audio::set(dev.mic, dev.device.as_deref(), percent)?,
+            VolCmd::Change { delta, dev } => {
+                audio::change(dev.mic, dev.device.as_deref(), delta)?;
+            }
+            VolCmd::Mute { state, dev } => {
+                audio::mute(dev.mic, dev.device.as_deref(), state)?;
+            }
+            VolCmd::Devices => {
+                let d = audio::devices()?;
+                if json {
+                    print_json(&d)
+                } else {
+                    for x in d {
+                        println!("{} {:9} {}", if x.default { "*" } else { " " }, x.kind, x.name)
+                    }
+                }
+            }
+            VolCmd::Default { name, mic, role } => {
+                use windows::Win32::Media::Audio::{eCommunications, eConsole, eMultimedia};
+                let r = role.map(|r| match r {
+                    Role::Console => eConsole,
+                    Role::Multimedia => eMultimedia,
+                    Role::Communications => eCommunications,
+                });
+                let n = audio::set_default(mic, &name, r)?;
+                eprintln!("default {} device: {n}", if mic { "recording" } else { "playback" });
+            }
+            VolCmd::Apps { mic } => {
+                let s = audio::sessions(mic)?;
+                if json {
+                    print_json(&s)
+                } else {
+                    for x in s {
+                        println!(
+                            "{:>6}  {:<28} {:>5.1}%{}  [{}]",
+                            x.pid,
+                            x.process,
+                            x.volume,
+                            if x.muted { " muted" } else { "" },
+                            x.device
+                        )
+                    }
+                }
+            }
+            VolCmd::App { process, percent, relative, mic } => audio::app(
+                mic,
+                &process,
+                if relative { audio::AppOp::Change(percent) } else { audio::AppOp::Set(percent) },
+            )?,
+            VolCmd::AppMute { process, state, mic } => audio::app(mic, &process, audio::AppOp::Mute(state))?,
+        },
+
+        Cmd::Win(w) => {
+            return match w {
+                WinCmd::List { hidden } => {
+                    let l = window::list(hidden);
+                    if json {
+                        print_json(&l)
+                    } else {
+                        for i in l {
+                            println!(
+                                "{:<12} {:>6} {:<22} {:>5},{:<5} {:>5}x{:<5} {}",
+                                i.hwnd, i.pid, i.process, i.x, i.y, i.width, i.height, i.title
+                            )
+                        }
+                    }
+                    Ok(0)
+                }
+                WinCmd::Info(t) => {
+                    let names = process::name_map();
+                    let v: Vec<_> = targets(&t, true)?.into_iter().map(|w| window::info(w, &names)).collect();
+                    print_json(&v);
+                    Ok(0)
+                }
+                WinCmd::Exists(t) => Ok(if targets(&t, false).is_ok() { 0 } else { 1 }),
+                WinCmd::Activate(t) => each(&t, |w| {
+                    window::force_foreground(w);
+                    Ok(())
+                }),
+                WinCmd::Close(t) => each(&t, window::close),
+                WinCmd::Kill(t) => each(&t, |w| process::kill_pid(window::pid(w))),
+                WinCmd::Min(t) => each(&t, |w| window::show(w, SW_MINIMIZE)),
+                WinCmd::Max(t) => each(&t, |w| window::show(w, SW_MAXIMIZE)),
+                WinCmd::Restore(t) => each(&t, |w| window::show(w, SW_RESTORE)),
+                WinCmd::Hide(t) => each(&t, |w| window::show(w, SW_HIDE)),
+                WinCmd::Show(t) => {
+                    for w in targets(&t, true)? {
+                        window::show(w, SW_SHOW)?
+                    }
+                    Ok(0)
+                }
+                WinCmd::Flash { t, count } => each(&t, |w| window::flash(w, count)),
+                WinCmd::Top { t, state } => each(&t, |w| window::set_topmost(w, state).map(|_| ())),
+                WinCmd::Opacity { t, percent } => each(&t, |w| window::set_opacity(w, percent)),
+                WinCmd::Move { t, x, y } => each(&t, |w| window::set_frame(w, Some(x), Some(y), None, None)),
+                WinCmd::Resize { t, width, height } => {
+                    each(&t, |w| window::set_frame(w, None, None, Some(width), Some(height)))
+                }
+                WinCmd::SetPos { t, x, y, width, height } => {
+                    each(&t, |w| window::set_frame(w, Some(x), Some(y), Some(width), Some(height)))
+                }
+                WinCmd::Center(t) => each(&t, window::center),
+                WinCmd::SetTitle { t, title } => each(&t, |w| window::set_title(w, &title)),
+                WinCmd::Wait { t, timeout } => {
+                    let start = std::time::Instant::now();
+                    loop {
+                        if targets(&t, false).is_ok() {
+                            return Ok(0);
+                        }
+                        if timeout.is_some_and(|ms| start.elapsed().as_millis() as u64 >= ms) {
+                            return Ok(1);
+                        }
+                        util::sleep_ms(200);
+                    }
+                }
+            };
+        }
+
+        Cmd::Proc(p) => {
+            return match p {
+                ProcCmd::List { filter } => {
+                    let f = filter.map(|f| f.to_lowercase());
+                    let mut l = process::list()?;
+                    l.retain(|p| f.as_ref().is_none_or(|f| p.name.to_lowercase().contains(f.as_str())));
+                    if json {
+                        print_json(&l)
+                    } else {
+                        for p in l {
+                            println!("{:>6} {:>6}  {}", p.pid, p.ppid, p.name)
+                        }
+                    }
+                    Ok(0)
+                }
+                ProcCmd::Kill { targets, tree } => {
+                    if targets.is_empty() {
+                        bail!("no target given");
+                    }
+                    for t in &targets {
+                        process::kill(t, tree)?;
+                    }
+                    Ok(0)
+                }
+                ProcCmd::Close { target } => {
+                    let procs = process::resolve(&target)?;
+                    if procs.is_empty() {
+                        bail!("no process matching '{target}'");
+                    }
+                    for p in procs {
+                        if let Ok(ws) = window::resolve(&window::Sel::Pid(p.pid), false) {
+                            for w in ws {
+                                window::close(w)?;
+                            }
+                        }
+                    }
+                    Ok(0)
+                }
+                ProcCmd::Priority { target, level } => process::set_priority(&target, level).map(|_| 0),
+                ProcCmd::Exists { target } => Ok(if process::resolve(&target)?.is_empty() { 1 } else { 0 }),
+                ProcCmd::WaitClose { target, timeout } => {
+                    Ok(if process::wait_close(&target, timeout)? { 0 } else { 1 })
+                }
+            };
+        }
+
+        Cmd::Exec(e) => {
+            let code = process::exec(&process::ExecOpts {
+                program: &e.program,
+                args: &e.args,
+                cwd: e.cwd.as_deref(),
+                show: e.show,
+                elevate: e.elevate,
+                wait: e.wait,
+            })?;
+            return Ok(code.map(|c| c as i32).unwrap_or(0));
+        }
+
+        Cmd::Monitor(m) => match m {
+            MonitorCmd::Off { delay } => display::monitor_power(display::MonPower::Off, delay)?,
+            MonitorCmd::Low { delay } => display::monitor_power(display::MonPower::Low, delay)?,
+            MonitorCmd::On => display::monitor_power(display::MonPower::On, 0)?,
+            MonitorCmd::List => {
+                let l = display::monitors();
+                if json {
+                    print_json(&l)
+                } else {
+                    for m in l {
+                        println!(
+                            "{} {}{:<14} {}x{} @ {}Hz  pos {},{}",
+                            m.index,
+                            if m.primary { "*" } else { " " },
+                            m.device,
+                            m.width,
+                            m.height,
+                            m.refresh_hz,
+                            m.x,
+                            m.y
+                        )
+                    }
+                }
+            }
+            MonitorCmd::Modes { monitor } => {
+                let l = display::modes(monitor)?;
+                if json {
+                    print_json(&l)
+                } else {
+                    for m in l {
+                        println!("{}x{} @ {}Hz {}bpp", m.width, m.height, m.refresh_hz, m.bits)
+                    }
+                }
+            }
+        },
+
+        Cmd::Brightness(b) => match b {
+            BrightnessCmd::Get { monitor } => {
+                let l = display::get_brightness(monitor)?;
+                if json {
+                    print_json(&l)
+                } else {
+                    for x in l {
+                        println!("{:>3}%  {}", x.percent, x.source)
+                    }
+                }
+            }
+            BrightnessCmd::Set { percent, monitor } => {
+                display::set_brightness(monitor, percent, false)?;
+            }
+            BrightnessCmd::Change { delta, monitor } => {
+                display::set_brightness(monitor, delta, true)?;
+            }
+        },
+
+        Cmd::SetDisplay(s) => {
+            let (w, h) = match &s.resolution {
+                Some(r) => {
+                    let (a, b) = r.split_once(['x', 'X']).context("resolution must look like 1920x1080")?;
+                    (Some(a.trim().parse()?), Some(b.trim().parse()?))
+                }
+                None => (None, None),
+            };
+            display::set_display(&display::SetDisplay {
+                monitor: s.monitor,
+                width: w,
+                height: h,
+                hz: s.hz,
+                bits: s.bits,
+                temporary: s.temp,
+            })?;
+        }
+
+        Cmd::Lock => power::lock()?,
+        Cmd::Sleep { force } => power::sleep(force)?,
+        Cmd::Hibernate { force } => power::hibernate(force)?,
+        Cmd::Shutdown(a) => power::exit_windows(power::Exit::Shutdown, a.force, a.delay, a.message.as_deref())?,
+        Cmd::Reboot(a) => power::exit_windows(power::Exit::Reboot, a.force, a.delay, a.message.as_deref())?,
+        Cmd::Logoff { force } => power::exit_windows(power::Exit::Logoff, force, 0, None)?,
+        Cmd::AbortShutdown => power::abort_shutdown()?,
+        Cmd::Screensaver => power::screensaver()?,
+        Cmd::KeepAwake { seconds, display } => power::keep_awake(seconds, display),
+
+        Cmd::Key(k) => {
+            let mode = if k.down {
+                input::KeyMode::Down
+            } else if k.up {
+                input::KeyMode::Up
+            } else {
+                input::KeyMode::Press
+            };
+            for r in 0..k.repeat.max(1) {
+                for (i, c) in k.combos.iter().enumerate() {
+                    if r > 0 || i > 0 {
+                        util::sleep_ms(k.delay);
+                    }
+                    input::key_combo(c, mode, k.hold)?;
+                }
+            }
+        }
+        Cmd::Type { text, delay } => input::type_text(&text, delay)?,
+        Cmd::Mouse(m) => match m {
+            MouseCmd::Pos => {
+                let (x, y) = input::pos()?;
+                if json {
+                    println!("{{\"x\":{x},\"y\":{y}}}")
+                } else {
+                    println!("{x} {y}")
+                }
+            }
+            MouseCmd::Move { x, y } => input::move_to(x, y)?,
+            MouseCmd::MoveBy { dx, dy } => input::move_by(dx, dy)?,
+            MouseCmd::Click { button, double, at, restore } => {
+                let orig = input::pos()?;
+                if let Some(p) = &at {
+                    input::move_to(p[0], p[1])?;
+                    util::sleep_ms(15);
+                }
+                input::button(button, input::KeyMode::Press, if double { 2 } else { 1 })?;
+                if restore {
+                    util::sleep_ms(15);
+                    input::move_to(orig.0, orig.1)?;
+                }
+            }
+            MouseCmd::Down { button } => input::button(button, input::KeyMode::Down, 1)?,
+            MouseCmd::Up { button } => input::button(button, input::KeyMode::Up, 1)?,
+            MouseCmd::Scroll { notches } => input::scroll(notches, false)?,
+            MouseCmd::Hscroll { notches } => input::scroll(notches, true)?,
+            MouseCmd::Drag { x1, y1, x2, y2, button, duration } => input::drag((x1, y1), (x2, y2), button, duration)?,
+        },
+
+        Cmd::Clip(c) => match c {
+            ClipCmd::Get => print!("{}", misc::clip_get()?),
+            ClipCmd::Set { text } => misc::clip_set(&if text == "-" { read_input("-")? } else { text })?,
+            ClipCmd::FromFile { path } => misc::clip_set(&read_input(&path)?)?,
+            ClipCmd::ToFile { path } => std::fs::write(&path, misc::clip_get()?)?,
+            ClipCmd::Clear => misc::clip_clear()?,
+        },
+
+        Cmd::Speak { text, rate, volume, xml } => misc::speak(&text, rate, volume, xml)?,
+        Cmd::Msgbox(m) => {
+            let (name, code) = misc::msgbox(&m.text, &m.title, m.icon, m.buttons, m.topmost);
+            println!("{name}");
+            return Ok(code);
+        }
+        Cmd::Confirm { text, title, cmd } => {
+            let (name, _) = misc::msgbox(&text, &title, misc::Icon::Question, misc::Buttons::YesNo, true);
+            if name != "yes" {
+                return Ok(7);
+            }
+            return run_args(&cmd, json);
+        }
+        Cmd::Notify { title, text, icon, timeout } => misc::notify(&title, &text, icon, timeout)?,
+        Cmd::Beep { freq, ms, sys } => match sys {
+            Some(s) => misc::sys_sound(s)?,
+            None => misc::beep(freq, ms)?,
+        },
+        Cmd::Screenshot(s) => {
+            if s.file.is_none() && !s.clipboard {
+                bail!("give an output file and/or --clipboard");
+            }
+            util::sleep_ms(s.delay);
+            let (x, y, w, h) = if let Some(r) = &s.region {
+                (r[0], r[1], r[2], r[3])
+            } else if let Some(sel) = &s.window {
+                let w = window::resolve(&window::parse_sel(sel)?, false)?[0];
+                let r = window::frame_rect(w);
+                (r.left, r.top, r.right - r.left, r.bottom - r.top)
+            } else if let Some(i) = s.monitor {
+                let m = display::monitors().into_iter().nth(i).with_context(|| format!("no monitor {i}"))?;
+                (m.x, m.y, m.width, m.height)
+            } else {
+                misc::virtual_screen()
+            };
+            let shot = misc::capture(x, y, w, h)?;
+            if let Some(f) = &s.file {
+                misc::save_png(&shot, f)?;
+            }
+            if s.clipboard {
+                misc::shot_to_clipboard(&shot)?;
+            }
+        }
+        Cmd::GetPixel { x, y } => {
+            let (px, py) = match (x, y) {
+                (Some(x), Some(y)) => (x, y),
+                _ => input::pos()?,
+            };
+            let (r, g, b) = misc::get_pixel(px, py)?;
+            if json {
+                println!("{{\"x\":{px},\"y\":{py},\"r\":{r},\"g\":{g},\"b\":{b},\"hex\":\"#{r:02X}{g:02X}{b:02X}\"}}")
+            } else {
+                println!("#{r:02X}{g:02X}{b:02X}  rgb({r}, {g}, {b})")
+            }
+        }
+        Cmd::EmptyBin { drive } => misc::empty_recycle_bin(drive.as_deref())?,
+        Cmd::Wait { ms } => util::sleep_ms(ms),
+        Cmd::Script { file } => {
+            let text = read_input(&file)?;
+            for (n, line) in text.lines().enumerate() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+                    continue;
+                }
+                let args = util::split_line(line);
+                let args: Vec<String> = match args.first().map(|s| s.to_lowercase()) {
+                    Some(f) if f == "ncmd" || f == "ncmd.exe" => args[1..].to_vec(),
+                    _ => args,
+                };
+                run_args(&args, json).with_context(|| format!("{file}:{}: {line}", n + 1))?;
+            }
+        }
+        Cmd::Log(l) => match l {
+            LogCmd::Show { lines } => match log::tail(lines) {
+                Ok(s) => println!("{s}"),
+                Err(_) => println!("(no log yet at {})", log::path().display()),
+            },
+            LogCmd::Path => println!("{}", log::path().display()),
+            LogCmd::Open => {
+                let p = log::path().display().to_string();
+                process::exec(&process::ExecOpts {
+                    program: &p,
+                    args: &[],
+                    cwd: None,
+                    show: process::Show::Normal,
+                    elevate: false,
+                    wait: false,
+                })?;
+            }
+            LogCmd::Clear => log::clear()?,
+        },
+        Cmd::Diag => {
+            println!("ncmd {}", env!("CARGO_PKG_VERSION"));
+            println!("os: {}", log::os_version());
+            println!("dpi awareness: {}", util::dpi_awareness());
+            println!("log: {}", log::path().display());
+            println!("\nmonitors:");
+            for m in display::monitors() {
+                println!(
+                    "  {} {}{} {}x{} @{}Hz pos {},{}",
+                    m.index, if m.primary { "*" } else { " " }, m.device, m.width, m.height, m.refresh_hz, m.x, m.y
+                );
+            }
+            println!("\nbrightness:");
+            match display::get_brightness(None) {
+                Ok(l) => l.iter().for_each(|b| println!("  {:>3}% {}", b.percent, b.source)),
+                Err(e) => println!("  {e:#}"),
+            }
+            println!("\naudio:");
+            match audio::devices() {
+                Ok(l) => l.iter().for_each(|d| println!("  {} {:9} {}", if d.default { "*" } else { " " }, d.kind, d.name)),
+                Err(e) => println!("  {e:#}"),
+            }
+            println!("\nmodern standby (S0ix): {}", power::modern_standby());
+        }
+        Cmd::Repeat { count, interval, cmd } => {
+            let mut i = 0u64;
+            while count == 0 || i < count {
+                if i > 0 {
+                    util::sleep_ms(interval);
+                }
+                run_args(&cmd, json)?;
+                i += 1;
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn main() -> ExitCode {
+    // Manifest already declares PMv2; this covers the case where the exe is run without it.
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            log::init(false);
+            if e.use_stderr() {
+                error!("bad arguments {raw:?}: {}", e.to_string().lines().next().unwrap_or(""));
+            }
+            e.exit();
+        }
+    };
+    log::init(cli.verbose);
+    debug!("ncmd {} on {}", env!("CARGO_PKG_VERSION"), log::os_version());
+    debug!("dpi awareness: {}", util::dpi_awareness());
+    let _com = com::Com::init();
+    let start = std::time::Instant::now();
+    let r = dispatch(cli.cmd, cli.json);
+    let ms = start.elapsed().as_millis();
+    match r {
+        Ok(code) => {
+            info!("{raw:?} -> exit {code} ({ms} ms)");
+            ExitCode::from(code.clamp(0, 255) as u8)
+        }
+        Err(e) => {
+            error!("{raw:?} FAILED ({ms} ms): {e:#}");
+            eprintln!("ncmd: {e:#}");
+            if !log::verbose() {
+                eprintln!("      (re-run with -v for a full trace; log: {})", log::path().display());
+            }
+            ExitCode::from(1)
+        }
+    }
+}
