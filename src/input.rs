@@ -304,3 +304,21 @@ pub fn drag(from: (i32, i32), to: (i32, i32), b: Button, duration_ms: u64) -> Re
     }
     send(&[btn(b, true)])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combos() {
+        assert_eq!(parse_combo("ctrl+shift+esc").unwrap(), [0x11, 0x10, 0x1B]);
+        assert_eq!(parse_combo("win+d").unwrap(), [0x5B, b'D' as u16]);
+        assert_eq!(parse_combo("F12").unwrap(), [0x7B]);
+        assert_eq!(parse_combo("f24").unwrap(), [0x87]);
+        assert_eq!(parse_combo("num7").unwrap(), [0x67]);
+        assert_eq!(parse_combo("0xAF").unwrap(), [0xAF]);
+        assert_eq!(parse_combo("alt+f4").unwrap(), [0x12, 0x73]);
+        assert!(parse_combo("ctrl+nosuchkey").is_err());
+        assert!(parse_combo("").is_err());
+    }
+}

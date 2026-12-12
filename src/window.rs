@@ -353,3 +353,23 @@ pub fn list(hidden: bool) -> Vec<WinInfo> {
         .collect()
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selectors() {
+        assert!(matches!(parse_sel("active").unwrap(), Sel::Active));
+        assert!(matches!(parse_sel("Cursor").unwrap(), Sel::Cursor));
+        assert!(matches!(parse_sel("Notepad").unwrap(), Sel::Title(t) if t == "notepad"));
+        assert!(matches!(parse_sel("class:Notepad").unwrap(), Sel::Class(c) if c == "Notepad"));
+        assert!(matches!(parse_sel("process:Chrome.exe").unwrap(), Sel::Process(p) if p == "chrome"));
+        assert!(matches!(parse_sel("pid:42").unwrap(), Sel::Pid(42)));
+        assert!(matches!(parse_sel("hwnd:0x1A").unwrap(), Sel::Hwnd(26)));
+        assert!(matches!(parse_sel("hwnd:26").unwrap(), Sel::Hwnd(26)));
+        // unknown prefix: whole string is a title substring (e.g. "C:\path")
+        assert!(matches!(parse_sel("Re: hello").unwrap(), Sel::Title(t) if t == "re: hello"));
+        assert!(parse_sel("pid:abc").is_err());
+    }
+}

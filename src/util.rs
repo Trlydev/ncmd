@@ -128,3 +128,33 @@ pub fn dpi_awareness() -> String {
         format!("{name}{} (system dpi {})", if pmv2 { " v2" } else { "" }, GetDpiForSystem())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_line_quotes() {
+        assert_eq!(split_line(r#"win activate "My App"  'x y' z"#), ["win", "activate", "My App", "x y", "z"]);
+        assert_eq!(split_line(r#"type "say \"hi\"""#), ["type", r#"say "hi""#]);
+        assert_eq!(split_line(r#"clip set """#), ["clip", "set", ""]);
+        assert!(split_line("   ").is_empty());
+    }
+
+    #[test]
+    fn quote_arg_roundtrip_rules() {
+        assert_eq!(quote_arg("plain"), "plain");
+        assert_eq!(quote_arg(""), r#""""#);
+        assert_eq!(quote_arg("a b"), r#""a b""#);
+        assert_eq!(quote_arg(r#"say "hi""#), r#""say \"hi\"""#);
+        assert_eq!(quote_arg(r"C:\dir with space\"), r#""C:\dir with space\\""#);
+    }
+
+    #[test]
+    fn norm_exe_and_toggle() {
+        assert_eq!(norm_exe("Spotify.EXE"), "spotify");
+        assert_eq!(norm_exe("chrome"), "chrome");
+        assert!(Toggle::Toggle.apply(false));
+        assert!(!Toggle::Off.apply(true));
+    }
+}
