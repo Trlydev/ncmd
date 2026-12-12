@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Drive the Windows test VM from the Linux host.
+#
+#   vm/vm.sh start | stop | kill | status | ip | view
+#   vm/vm.sh setup-iso            build the one-time guest setup CD and insert it
+#   vm/vm.sh ssh [cmd...]         shell / run a cmd.exe command line in the VM
+#   vm/vm.sh deploy               cargo build --release, copy ncmd.exe to C:\ncmd
+#   vm/vm.sh run  <ncmd args...>  run ncmd over SSH (no desktop: audio, registry, power, proc …)
+#   vm/vm.sh ui   <ncmd args...>  run ncmd in the logged-in desktop session (win, key, mouse, clip …)
+#   vm/vm.sh uie  <ncmd args...>  same, elevated
+#   vm/vm.sh shot [file.png]      screenshot of the VM display
+#   vm/vm.sh snap <name> | revert <name> | snaps
+#
+# Config (env or vm/.env): NCMD_VM (libvirt domain, default win11), NCMD_VM_USER (Windows user).
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+[[ -f $ROOT/vm/.env ]] && source "$ROOT/vm/.env"
+export LIBVIRT_DEFAULT_URI=qemu:///system
+DOM=${NCMD_VM:-win11}
+VMUSER=${NCMD_VM_USER:-}
+SSHOPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 -o BatchMode=yes)
+EXE=$ROOT/target/x86_64-pc-windows-gnu/release/ncmd.exe
+
+die() { echo "vm.sh: $*" >&2; exit 1; }
+
+ip() {
+    local a
+    for src in lease arp agent; do
+        a=$(virsh domifaddr "$DOM" --source "$src" 2>/dev/null | awk '/ipv4/{split($4,x,"/"); print x[1]; exit}')
+        [[ -n $a ]] && { echo "$a"; return; }
+    done
+    return 1
+}
+
+target() {
+    [[ -n $VMUSER ]] || die "set NCMD_VM_USER (Windows username) in vm/.env"
+    local a; a=$(ip) || die "VM has no IP yet (running? network up?)"
+    echo "$VMUSER@$a"
+}
+
+# Quote one argument for the Windows command line (CommandLineToArgvW rules) + cmd.exe metachars.
+winquote() {
+    local a=$1
+    if [[ -n $a && $a != *[[:space:]\"\&\|\<\>\^%]* ]]; then printf '%s' "$a"; return; fi
+    a=$(printf '%s' "$a" | sed -E 's/(\\*)"/\1\1\\"/g; s/(\\+)$/\1\1/')
+    printf '"%s"' "$a"
+}
+cmdline() { local out=() a; for a in "$@"; do out+=("$(winquote "$a")"); done; printf '%s' "${out[*]}"; }
+
+vssh() { ssh "${SSHOPTS[@]}" "$(target)" "$@"; }
+
+wait_ssh() {
+    local t=${1:-300} i
+    for ((i = 0; i < t; i += 3)); do
+        vssh "exit 0" 2>/dev/null && return 0
+        sleep 3
+    done
+    die "SSH not reachable after ${t}s"
+}
+
+case ${1:-} in
+start)  virsh start "$DOM" ;;
+stop)   virsh shutdown "$DOM" ;;
+kill)   virsh destroy "$DOM" ;;
+status) virsh domstate "$DOM"; ip || true ;;
+ip)     ip ;;
+view)   (virt-viewer -c "$LIBVIRT_DEFAULT_URI" "$DOM" >/dev/null 2>&1 &) ;;
+wait)   wait_ssh "${2:-300}" ;;
+setup-iso)
+    out=$ROOT/target/vm; mkdir -p "$out/cd"
+    cp "$ROOT"/vm/guest/{setup.ps1,ui.ps1,SETUP.cmd} "$out/cd/"
+    sed -i 's/\r\?$/\r/' "$out/cd/SETUP.cmd"
+    cat ~/.ssh/id_*.pub > "$out/cd/authorized_keys"
+    msi=${OPENSSH_MSI:-$out/OpenSSH-Win64.msi}
+    if [[ ! -f $msi ]]; then
+        curl -fsSL -o "$msi" https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/OpenSSH-Win64-v10.4.0.0.msi
+    fi
+    cp "$msi" "$out/cd/OpenSSH-Win64.msi"
+    xorriso -as mkisofs -quiet -J -joliet-long -V NCMD_SETUP -o "$out/ncmd-setup.iso" "$out/cd"
+    chmod 644 "$out/ncmd-setup.iso"
+    virsh change-media "$DOM" sdb "$out/ncmd-setup.iso" --insert --config $([[ $(virsh domstate "$DOM") == running ]] && echo --live) \
+        || virsh change-media "$DOM" sdb "$out/ncmd-setup.iso" --update --config
+    echo "Inserted $out/ncmd-setup.iso — in the VM open the CD drive and run SETUP.cmd"
+    ;;
+ssh)    shift; if (($#)); then vssh "$*"; else ssh "${SSHOPTS[@]}" -t "$(target)"; fi ;;
+deploy)
+    (cd "$ROOT" && cargo build --release --quiet)
+    scp "${SSHOPTS[@]}" -q "$EXE" "$(target):C:/ncmd/ncmd.new.exe"
+    vssh 'move /y C:\ncmd\ncmd.new.exe C:\ncmd\ncmd.exe >nul'
+    echo "deployed $(stat -c %s "$EXE") bytes"
+    ;;
+run)    shift; vssh "C:\\ncmd\\ncmd.exe $(cmdline "$@")" ;;
+ui|uie)
+    el=; [[ $1 == uie ]] && el=-Elevated
+    shift
+    b64=$(printf 'C:\\ncmd\\ncmd.exe %s' "$(cmdline "$@")" | base64 -w0)
+    vssh "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\ncmd\\ui.ps1 $el -B64 $b64"
+    ;;
+uicmd)  # raw command line in the desktop session
+    shift; vssh "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\ncmd\\ui.ps1 -B64 $(printf '%s' "$*" | base64 -w0)" ;;
+shot)
+    f=${2:-$ROOT/target/vm/screen.png}; mkdir -p "$(dirname "$f")"
+    virsh screenshot "$DOM" "$f.tmp" >/dev/null
+    if file "$f.tmp" | grep -q PNG; then mv "$f.tmp" "$f"
+    else magick "$f.tmp" "$f" 2>/dev/null || python3 -I -c "import sys;from PIL import Image;Image.open(sys.argv[1]).save(sys.argv[2])" "$f.tmp" "$f"; rm -f "$f.tmp"; fi
+    echo "$f"
+    ;;
+snap)   [[ -n ${2:-} ]] || die "snap <name>"
+        if [[ $(virsh domstate "$DOM") == running ]]; then
+            virsh snapshot-create-as "$DOM" "$2" --memspec "file=/var/lib/libvirt/images/$DOM.$2.mem,snapshot=external" --diskspec sda,snapshot=external --atomic
+        else
+            virsh snapshot-create-as "$DOM" "$2" --disk-only --atomic
+        fi ;;
+revert) [[ -n ${2:-} ]] || die "revert <name>"; virsh snapshot-revert "$DOM" "$2" ;;
+snaps)  virsh snapshot-list "$DOM" --tree ;;
+*)      sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac
