@@ -23,7 +23,7 @@ day-to-day commands and fixes the ones that stopped working well on modern Windo
 ## Install
 With [Scoop](https://scoop.sh):
 ```
-scoop bucket add ncmd https://github.com/trlyd3v/ncmd
+scoop bucket add ncmd https://github.com/Trlydev/ncmd
 scoop install ncmd          # or, for use over SSH (system PATH):  scoop install -g ncmd   (as admin)
 ```
 Or download `ncmd.exe` from the releases and let it install itself:
