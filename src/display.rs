@@ -450,3 +450,186 @@ pub fn set_brightness(index: Option<usize>, pct: i32, relative: bool) -> Result<
     }
     Ok(n)
 }
+
+// ---------------------------------------------------------------- input source (DDC/CI VCP 0x60)
+
+/// MCCS input-source codes. Monitors vary (USB-C especially); a raw number always works.
+const INPUTS: &[(u32, &str, &[&str])] = &[
+    (0x01, "vga1", &["vga"]),
+    (0x02, "vga2", &[]),
+    (0x03, "dvi1", &["dvi"]),
+    (0x04, "dvi2", &[]),
+    (0x05, "composite1", &["composite"]),
+    (0x07, "svideo1", &["svideo"]),
+    (0x0C, "component1", &["component"]),
+    (0x0F, "dp1", &["dp", "displayport", "displayport1"]),
+    (0x10, "dp2", &["displayport2"]),
+    (0x11, "hdmi1", &["hdmi"]),
+    (0x12, "hdmi2", &[]),
+    (0x13, "hdmi3", &[]),
+    (0x1B, "usbc1", &["usbc", "usb-c", "typec", "thunderbolt"]),
+    (0x1C, "usbc2", &["usb-c2"]),
+];
+
+pub fn input_name(code: u32) -> String {
+    INPUTS.iter().find(|(c, ..)| *c == code).map_or_else(|| format!("0x{code:02X}"), |(_, n, _)| n.to_string())
+}
+
+fn parse_input(spec: &str) -> Result<u32> {
+    let s = spec.trim().to_lowercase().replace([' ', '_'], "");
+    if let Some((c, ..)) = INPUTS.iter().find(|(_, n, alias)| *n == s || alias.contains(&s.as_str())) {
+        return Ok(*c);
+    }
+    match s.strip_prefix("0x") {
+        Some(h) => u32::from_str_radix(h, 16).ok(),
+        None => s.parse().ok(),
+    }
+    .with_context(|| {
+        format!(
+            "unknown input '{spec}'; use {} or a number",
+            INPUTS.iter().map(|(_, n, _)| *n).collect::<Vec<_>>().join(", ")
+        )
+    })
+}
+
+/// Input codes listed in the monitor's capability string: "... vcp(... 60(0F 11 12) ...)".
+fn caps_inputs(h: HANDLE) -> Vec<u32> {
+    unsafe {
+        let mut len = 0u32;
+        if GetCapabilitiesStringLength(h, &mut len) == 0 || len == 0 {
+            return vec![];
+        }
+        let mut buf = vec![0u8; len as usize];
+        if CapabilitiesRequestAndCapabilitiesReply(h, &mut buf) == 0 {
+            return vec![];
+        }
+        let caps = String::from_utf8_lossy(&buf).to_uppercase();
+        debug!("ddc: capabilities {caps}");
+        let Some(vcp) = caps.find("VCP(") else { return vec![] };
+        let rest = &caps[vcp + 4..];
+        // find " 60(" / "(60(" at nesting depth 1 of the vcp list
+        let bytes = rest.as_bytes();
+        let mut depth = 0;
+        for i in 0..bytes.len() {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                _ if depth == 0 && rest[i..].starts_with("60(") && (i == 0 || bytes[i - 1] == b' ') => {
+                    let list = &rest[i + 3..];
+                    let end = list.find(')').unwrap_or(0);
+                    return list[..end].split_whitespace().filter_map(|x| u32::from_str_radix(x, 16).ok()).collect();
+                }
+                _ => {}
+            }
+        }
+        vec![]
+    }
+}
+
+#[derive(Serialize)]
+pub struct InputInfo {
+    pub monitor: usize,
+    pub name: String,
+    pub current: String,
+    pub current_code: u32,
+    pub supported: Vec<String>,
+}
+
+/// DDC/CI monitors that answer the input-source query: (index, handle owner, physical monitor).
+fn input_monitors(index: Option<usize>) -> Result<Vec<(usize, Physical)>> {
+    let all = monitors();
+    let mut out = Vec::new();
+    for (i, m) in all.iter().enumerate() {
+        if index.is_some_and(|x| x != i) {
+            continue;
+        }
+        out.push((i, physical(HMONITOR(m.hmon as *mut _))));
+    }
+    if let Some(i) = index
+        && out.is_empty()
+    {
+        bail!("no monitor {i} (see `ncmd monitor list`)");
+    }
+    Ok(out)
+}
+
+pub fn get_inputs(index: Option<usize>) -> Result<Vec<InputInfo>> {
+    let mut out = Vec::new();
+    for (i, phys) in input_monitors(index)? {
+        for pm in &phys.0 {
+            let mut cur = 0u32;
+            let ok = unsafe { GetVCPFeatureAndVCPFeatureReply(pm.hPhysicalMonitor, 0x60, None, &mut cur, None) };
+            debug!("ddc: monitor {i} input (VCP 0x60) ok={ok} value=0x{cur:02X}");
+            if ok == 0 {
+                continue;
+            }
+            let cur = cur & 0xFF; // some monitors put garbage in the high byte
+            out.push(InputInfo {
+                monitor: i,
+                name: from_wide(&{ pm.szPhysicalMonitorDescription }),
+                current: input_name(cur),
+                current_code: cur,
+                supported: caps_inputs(pm.hPhysicalMonitor).into_iter().map(input_name).collect(),
+            });
+        }
+    }
+    if out.is_empty() {
+        bail!("no monitor answers DDC/CI input queries (enable DDC/CI in the monitor's on-screen menu; laptop panels and TVs usually can't)");
+    }
+    Ok(out)
+}
+
+/// Switch input. With several DDC/CI monitors, `index` is required.
+pub fn set_input(index: Option<usize>, spec: &str) -> Result<String> {
+    let code = parse_input(spec)?;
+    let mons = input_monitors(index)?; // owns the handles until the end of this function
+    let mut candidates = Vec::new();
+    for (i, phys) in &mons {
+        for pm in &phys.0 {
+            let mut cur = 0u32;
+            if unsafe { GetVCPFeatureAndVCPFeatureReply(pm.hPhysicalMonitor, 0x60, None, &mut cur, None) } != 0 {
+                candidates.push((*i, pm.hPhysicalMonitor, from_wide(&{ pm.szPhysicalMonitorDescription })));
+            }
+        }
+    }
+    match candidates.as_slice() {
+        [] => Err(anyhow::anyhow!("no monitor answers DDC/CI (enable DDC/CI in the monitor's on-screen menu)")),
+        [(i, h, name)] => {
+            let ok = unsafe { SetVCPFeature(*h, 0x60, code) };
+            debug!("ddc: monitor {i} SetVCPFeature(0x60, 0x{code:02X}) ok={ok}");
+            if ok == 0 {
+                Err(anyhow::anyhow!("monitor {i} ({name}) refused input {}: {}", input_name(code), windows::core::Error::from_win32()))
+            } else {
+                Ok(format!("monitor {i} ({name}) -> {}", input_name(code)))
+            }
+        }
+        many => Err(anyhow::anyhow!(
+            "{} monitors support input switching; pick one with -m: {}",
+            many.len(),
+            many.iter().map(|(i, _, n)| format!("{i} = {n}")).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    #[test]
+    fn input_names() {
+        assert_eq!(parse_input("HDMI").unwrap(), 0x11);
+        assert_eq!(parse_input("hdmi2").unwrap(), 0x12);
+        assert_eq!(parse_input("DisplayPort").unwrap(), 0x0F);
+        assert_eq!(parse_input("usb-c").unwrap(), 0x1B);
+        assert_eq!(parse_input("0x0f").unwrap(), 0x0F);
+        assert_eq!(parse_input("17").unwrap(), 0x11);
+        assert!(parse_input("toaster").is_err());
+        assert_eq!(input_name(0x11), "hdmi1");
+        assert_eq!(input_name(0x99), "0x99");
+    }
+}

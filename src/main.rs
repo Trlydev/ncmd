@@ -7,8 +7,10 @@ mod audio;
 mod com;
 mod display;
 mod help;
+mod hotkey;
 mod input;
 mod install;
+mod media;
 mod misc;
 mod power;
 mod process;
@@ -188,6 +190,12 @@ enum Cmd {
         #[arg(value_enum, default_value = "all")]
         what: shell::Refresh,
     },
+    /// Global hotkeys that run ncmd commands: `ncmd hotkey add ctrl+alt+m vol mute` (needs the agent)
+    #[command(subcommand)]
+    Hotkey(HotkeyCmd),
+    /// Control what's playing (Spotify, browser, players): `ncmd media next`, `ncmd media info`
+    #[command(subcommand)]
+    Media(MediaCmd),
     /// Text to speech (SAPI)
     Speak {
         text: String,
@@ -259,7 +267,16 @@ enum Cmd {
 enum AgentCmd {
     /// Run the agent in this desktop session (started by `ncmd install` at logon)
     #[command(hide = true)]
-    Run,
+    Run {
+        /// Started by the logon entry: exit if autostart is off
+        #[arg(long)]
+        logon: bool,
+    },
+    /// Start the agent at logon: on / off (no argument = show)
+    Autostart {
+        #[arg(value_enum)]
+        state: Option<util::OnOff>,
+    },
     /// Is an agent reachable from here?
     Status,
     /// Stop your agent
@@ -400,6 +417,51 @@ struct ShortcutArgs {
     /// Tooltip text
     #[arg(long)]
     description: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum HotkeyCmd {
+    /// Add or replace: `ncmd hotkey add ctrl+alt+m vol mute`
+    Add {
+        /// Key combo: ctrl+alt+m, win+shift+f1, f13, playpause …
+        keys: String,
+        /// The ncmd command to run
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Remove a hotkey
+    #[command(alias = "rm", alias = "del")]
+    Remove { keys: String },
+    /// List configured hotkeys
+    #[command(alias = "ls")]
+    List,
+    /// Re-read the config and show which keys registered (e.g. after editing hotkeys.json)
+    Reload,
+}
+
+#[derive(Subcommand)]
+enum MediaCmd {
+    Play(MediaApp),
+    Pause(MediaApp),
+    /// Play / pause
+    #[command(alias = "playpause")]
+    Toggle(MediaApp),
+    Next(MediaApp),
+    #[command(alias = "previous")]
+    Prev(MediaApp),
+    Stop(MediaApp),
+    /// Title, artist, position of what's playing
+    #[command(alias = "now")]
+    Info(MediaApp),
+    /// Every app currently reporting media
+    List,
+}
+
+#[derive(Args)]
+struct MediaApp {
+    /// Only this app (part of its name: spotify, chrome, firefox, vlc …)
+    #[arg(long, short)]
+    app: Option<String>,
 }
 
 // ------------------------------------------------------------------ vol
@@ -658,6 +720,13 @@ enum MonitorCmd {
     On,
     /// List monitors with index, position and mode
     List,
+    /// Switch input (DDC/CI): `ncmd monitor input hdmi1`; no argument = show current and supported
+    Input {
+        /// hdmi1, hdmi2, dp1, dp2, usbc, dvi, vga … or a number (MCCS code)
+        input: Option<String>,
+        #[arg(long, short)]
+        monitor: Option<usize>,
+    },
     /// List supported modes for a monitor
     Modes {
         #[arg(long, short)]
@@ -886,6 +955,12 @@ fn read_input(src: &str) -> Result<String> {
     }
 }
 
+/// Does this parse as an ncmd command line? (used to validate hotkey commands)
+pub fn check_args(args: &[String]) -> Result<()> {
+    Cli::try_parse_from(std::iter::once("ncmd".to_string()).chain(args.iter().cloned()))?;
+    Ok(())
+}
+
 pub fn run_args(args: &[String], json: bool) -> Result<i32> {
     debug!("nested command: {args:?}");
     let cli = Cli::try_parse_from(std::iter::once("ncmd".to_string()).chain(args.iter().cloned()))?;
@@ -904,6 +979,7 @@ fn needs_desktop(c: &Cmd) -> bool {
         Cmd::Win(_)
             | Cmd::Exec(_)
             | Cmd::Play { .. }
+            | Cmd::Media(_)
             | Cmd::Refresh { .. }
             | Cmd::Reg(RegCmd::Open { .. })
             | Cmd::Monitor(_)
@@ -937,11 +1013,27 @@ fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
         Cmd::Uninstall { agent_only: true } => install::uninstall_agent()?,
         Cmd::Uninstall { agent_only: false } => install::uninstall()?,
         Cmd::Agent(a) => match a {
-            AgentCmd::Run => agent::serve()?,
-            AgentCmd::Status => println!("{}", agent::status()?),
+            AgentCmd::Run { logon } => agent::serve(logon)?,
+            AgentCmd::Status => {
+                let (running, text) = agent::status();
+                println!("{text}");
+                return Ok(if running { 0 } else { 1 });
+            }
+            AgentCmd::Autostart { state: None } => {
+                println!("autostart at logon: {}", if install::autostart() { "on" } else { "off" })
+            }
+            AgentCmd::Autostart { state: Some(st) } => {
+                let on = st == util::OnOff::On;
+                install::set_autostart(on)?;
+                println!(
+                    "the agent will {}start at logon{}",
+                    if on { "" } else { "not " },
+                    if on { "" } else { " (still running now; `ncmd agent stop` stops it; hotkeys and SSH need it running)" }
+                );
+            }
             AgentCmd::Stop => agent::stop()?,
             AgentCmd::Start => {
-                if let Ok(st) = agent::status() {
+                if let (true, st) = agent::status() {
                     println!("{st}");
                     return Ok(0);
                 }
@@ -1187,6 +1279,23 @@ fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
                     }
                 }
             }
+            MonitorCmd::Input { input: None, monitor } => {
+                let l = display::get_inputs(monitor)?;
+                if json {
+                    print_json(&l)
+                } else {
+                    for m in l {
+                        println!(
+                            "monitor {} {:<28} input {}{}",
+                            m.monitor,
+                            m.name,
+                            m.current,
+                            if m.supported.is_empty() { String::new() } else { format!("   (supports {})", m.supported.join(", ")) }
+                        )
+                    }
+                }
+            }
+            MonitorCmd::Input { input: Some(i), monitor } => eprintln!("{}", display::set_input(monitor, &i)?),
             MonitorCmd::Modes { monitor } => {
                 let l = display::modes(monitor)?;
                 if json {
@@ -1426,6 +1535,79 @@ fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
             eprintln!("moved {n} item(s) to the recycle bin");
         }
         Cmd::Refresh { what } => shell::refresh(what),
+        Cmd::Hotkey(hk) => {
+            let reload = |what: &str| match agent::reload_hotkeys() {
+                Some(r) => print!("{r}"),
+                None => println!(
+                    "{what} — the agent isn't running, so hotkeys aren't active yet (`ncmd agent start`{})",
+                    if install::autostart() { "; it also starts at logon" } else { "; autostart at logon is off" }
+                ),
+            };
+            match hk {
+                HotkeyCmd::Add { keys, command } => {
+                    let k = hotkey::add(&keys, &command)?;
+                    reload(&format!("saved {k}"));
+                }
+                HotkeyCmd::Remove { keys } => {
+                    if !hotkey::remove(&keys)? {
+                        bail!("no hotkey {keys} (see `ncmd hotkey list`)");
+                    }
+                    reload(&format!("removed {keys}"));
+                }
+                HotkeyCmd::List => {
+                    let l = hotkey::list()?;
+                    if json {
+                        print_json(&l)
+                    } else if l.is_empty() {
+                        println!("no hotkeys yet — e.g. `ncmd hotkey add ctrl+alt+m vol mute`  ({})", hotkey::config_path())
+                    } else {
+                        for h in l {
+                            println!("{:<18} ncmd {}", h.keys, h.command)
+                        }
+                    }
+                }
+                HotkeyCmd::Reload => reload("config is fine"),
+            }
+        }
+        Cmd::Media(m) => {
+            use media::Action as A;
+            let act = |a: MediaApp, x: A| -> Result<()> {
+                let app = media::control(a.app.as_deref(), x)?;
+                debug!("media: {app} ok");
+                Ok(())
+            };
+            match m {
+                MediaCmd::Play(a) => act(a, A::Play)?,
+                MediaCmd::Pause(a) => act(a, A::Pause)?,
+                MediaCmd::Toggle(a) => act(a, A::Toggle)?,
+                MediaCmd::Next(a) => act(a, A::Next)?,
+                MediaCmd::Prev(a) => act(a, A::Prev)?,
+                MediaCmd::Stop(a) => act(a, A::Stop)?,
+                MediaCmd::Info(a) => {
+                    let i = media::info(a.app.as_deref())?;
+                    if json {
+                        print_json(&i)
+                    } else {
+                        let who = if i.artist.is_empty() { i.title.clone() } else { format!("{} — {}", i.artist, i.title) };
+                        let time = if i.duration_s > 0.0 { format!("  {}/{}", media::fmt_time(i.position_s), media::fmt_time(i.duration_s)) } else { String::new() };
+                        println!("{} [{}] {}{}", i.app, i.status, who, time)
+                    }
+                }
+                MediaCmd::List => {
+                    let l = media::list()?;
+                    if json {
+                        print_json(&l)
+                    } else if l.is_empty() {
+                        println!("nothing is reporting media right now")
+                    } else {
+                        for i in l {
+                            let who = if i.artist.is_empty() { i.title } else { format!("{} — {}", i.artist, i.title) };
+                            println!("{:<16} {:<8} {who}", i.app, i.status)
+                        }
+                    }
+                }
+            }
+        }
         Cmd::Speak { text, rate, volume, xml } => misc::speak(&text, rate, volume, xml)?,
         Cmd::Msgbox(m) => {
             let (name, code) = misc::msgbox(&m.text, &m.title, m.icon, m.buttons, m.topmost);

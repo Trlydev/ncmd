@@ -51,6 +51,9 @@ struct Request {
     /// The client's own exe: the command runs with the caller's ncmd version, not the agent's.
     #[serde(default)]
     exe: Option<String>,
+    /// Re-read hotkeys.json and report what got registered.
+    #[serde(default)]
+    hotkeys_reload: bool,
 }
 
 fn pipe_name(session: u32) -> String {
@@ -173,7 +176,12 @@ fn relaunch_from_private_copy() -> Result<bool> {
     Ok(true)
 }
 
-pub fn serve() -> Result<()> {
+/// `logon`: started by the logon entry — respects `ncmd agent autostart off`.
+pub fn serve(logon: bool) -> Result<()> {
+    if logon && !crate::install::autostart() {
+        info!("agent: autostart is off; not starting at logon");
+        return Ok(());
+    }
     if !has_desktop() {
         bail!("the agent must run inside a desktop session");
     }
@@ -191,6 +199,7 @@ pub fn serve() -> Result<()> {
         bInheritHandle: false.into(),
     };
     info!("agent: listening on {} (session {session})", pipe_name(session));
+    crate::hotkey::start_thread();
     crate::install::broadcast_env_change();
     let mut first = true;
     let mut retries = 0;
@@ -250,6 +259,13 @@ fn handle(conn: File) -> Result<()> {
     if req.quit {
         info!("agent: stop requested");
         std::process::exit(0);
+    }
+    if req.hotkeys_reload {
+        let report = crate::hotkey::reload_and_report();
+        let mut c = conn;
+        write_frame(&mut c, 1, format!("{report}\n").as_bytes())?;
+        write_frame(&mut c, 3, &0i32.to_le_bytes())?;
+        return Ok(());
     }
     if let Some(exe) = &req.restart {
         info!("agent: restarting from {exe}");
@@ -412,6 +428,7 @@ pub fn relay(args: &[String]) -> Result<i32> {
         quit: false,
         restart: None,
         exe: std::env::current_exe().ok().map(|p| p.display().to_string()),
+        hotkeys_reload: false,
     };
     debug!("agent: relaying {:?} to session {session}", req.args);
     let mut line = serde_json::to_vec(&req)?;
@@ -436,11 +453,28 @@ pub fn relay(args: &[String]) -> Result<i32> {
     }
 }
 
-/// `ncmd agent status`: which session has a reachable agent.
-pub fn status() -> Result<String> {
+/// `ncmd agent status`: (running?, text).
+pub fn status() -> (bool, String) {
+    let auto = if crate::install::autostart() { "on" } else { "off" };
     match connect() {
-        Ok((_, s)) => Ok(format!("agent running in session {s} (this process: session {})", current_session())),
-        Err(e) => Err(e),
+        Ok((_, s)) => (true, format!("agent running in session {s} (this process: session {}); autostart at logon: {auto}", current_session())),
+        Err(_) => (false, format!("no agent running — start it with `ncmd agent start`; autostart at logon: {auto}")),
+    }
+}
+
+/// Ask the running agent to reload hotkeys. None if no agent is running.
+pub fn reload_hotkeys() -> Option<String> {
+    let (mut pipe, _) = connect().ok()?;
+    let mut line = serde_json::to_vec(&Request { hotkeys_reload: true, ..Default::default() }).ok()?;
+    line.push(b'\n');
+    pipe.write_all(&line).ok()?;
+    let mut out = String::new();
+    loop {
+        match read_frame(&mut pipe).ok()? {
+            (1, d) => out.push_str(&String::from_utf8_lossy(&d)),
+            (3, _) => return Some(out),
+            _ => return None,
+        }
     }
 }
 

@@ -33,6 +33,8 @@ public static class W {
     public static string Text(IntPtr h) { var s = new StringBuilder(512); GetWindowText(h, s, 512); return s.ToString(); }
     public static RECT Frame(IntPtr h) { RECT r; DwmGetWindowAttribute(h, 9, out r, 16); return r; }
     public static string Cursor() { POINT p; GetCursorPos(out p); return p.X + " " + p.Y; }
+    [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
+    [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr h, int id);
 }
 '@
 
@@ -79,7 +81,8 @@ function NStart {
 
 function WaitFor([scriptblock]$cond, [int]$ms = 5000) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    while ($sw.ElapsedMilliseconds -lt $ms) { if (& $cond) { return $true }; Start-Sleep -Milliseconds 50 }
+    # a condition that throws (e.g. clipboard busy because the command under test is writing it) = not yet
+    while ($sw.ElapsedMilliseconds -lt $ms) { try { if (& $cond) { return $true } } catch {}; Start-Sleep -Milliseconds 50 }
     return $false
 }
 
@@ -200,6 +203,16 @@ foreach ($fly in @(@('Search', 'win+s'), @('Start', 'win'))) {
         N0 win activate $T | Out-Null
         if (WaitFor { [W]::GetForegroundWindow() -eq $A }) { return $true }
         throw "foreground is '{0}'" -f [W]::Text([W]::GetForegroundWindow())
+    }
+}
+foreach ($how in 'alt', 'click') {
+    Check "win activate fallback: $how" {
+        N0 key win+d | Out-Null; Start-Sleep -Milliseconds 700      # desktop in front
+        N0 mouse move 700 600 | Out-Null
+        $env:NCMD_TEST_ACTIVATE = $how
+        try { N0 win activate $T | Out-Null } finally { Remove-Item Env:NCMD_TEST_ACTIVATE }
+        Assert (WaitFor { [W]::GetForegroundWindow() -eq $A }) "fallback '$how' did not activate"
+        [W]::Cursor() -eq '700 600'   # the click fallback must put the mouse back
     }
 }
 Check 'win move (visible frame)' { N0 win move $T 200 150 | Out-Null; $r = [W]::Frame($A); ($r.L -eq 200) -and ($r.T -eq 150) }
@@ -437,6 +450,74 @@ Check 'play --background is really audible (audio session appears)' {
     $seen
 }
 Check 'play missing file' { N play "$tmp\nope.mp3" | Out-Null; ($global:rc -ne 0) -and ($global:err -match 'no such file') }
+
+# ======================================================================== v0.4.0: hotkeys (needs the agent)
+foreach ($k in (J hotkey list)) { N hotkey remove $k.keys | Out-Null }
+Check 'hotkey add + fire' {
+    $o = N0 hotkey add ctrl+alt+f9 clip set 'hotkey fired'
+    Assert ($o -match 'ctrl\+alt\+f9\s+ok') "agent report: $o"
+    [Windows.Forms.Clipboard]::SetText('before')
+    N0 key ctrl+alt+f9 | Out-Null
+    WaitFor { [Windows.Forms.Clipboard]::GetText() -eq 'hotkey fired' } 5000
+}
+Check 'hotkey list' { $l = @(J hotkey list); ($l.Count -eq 1) -and ($l[0].keys -eq 'ctrl+alt+f9') -and ($l[0].command -eq 'clip set "hotkey fired"') }
+Check 'hotkey replace same keys' {
+    N0 hotkey add alt+ctrl+F9 clip set replaced | Out-Null
+    Assert (@(J hotkey list).Count -eq 1) "duplicate entry"
+    N0 key ctrl+alt+f9 | Out-Null
+    WaitFor { [Windows.Forms.Clipboard]::GetText() -eq 'replaced' } 5000
+}
+Check 'hotkey taken by another program' {
+    # this test process grabs ctrl+alt+f11 first (MOD_ALT=1 | MOD_CONTROL=2, VK_F11=0x7A)
+    Assert ([W]::RegisterHotKey([IntPtr]::Zero, 77, 0x3, 0x7A)) "test could not grab ctrl+alt+f11"
+    $o = N0 hotkey add ctrl+alt+f11 clip set x
+    [W]::UnregisterHotKey([IntPtr]::Zero, 77) | Out-Null
+    N0 hotkey remove ctrl+alt+f11 | Out-Null
+    $o -match 'ctrl\+alt\+f11\s+FAILED.*already used'
+}
+Check 'hotkey rejects bad input' {
+    N hotkey add m clip clear | Out-Null; Assert ($global:rc -ne 0 -and $global:err -match 'modifier') "single key: $global:err"
+    N hotkey add ctrl+alt+f10 nosuchcommand | Out-Null; Assert ($global:rc -ne 0 -and $global:err -match 'not a valid command') "bad cmd: $global:err"
+    @(J hotkey list).Count -eq 1
+}
+Check 'hotkey remove' {
+    $o = N0 hotkey remove ctrl+alt+f9
+    Assert ($o -match 'no hotkeys') "report: $o"
+    [Windows.Forms.Clipboard]::SetText('untouched'); N0 key ctrl+alt+f9 | Out-Null; Start-Sleep -Milliseconds 700
+    [Windows.Forms.Clipboard]::GetText() -eq 'untouched'
+}
+
+# ======================================================================== media (Windows "now playing")
+Check 'media: nothing playing is explained' {
+    Get-Process Microsoft.Media.Player -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 800
+    N media pause | Out-Null; ($global:rc -ne 0) -and ($global:err -match 'nothing is playing')
+}
+Check 'media info/pause/toggle/stop via Media Player' {
+    N0 exec "$env:SystemRoot\Media\Alarm10.wav" | Out-Null
+    Assert (WaitFor { (N media info --json) -match '"playing"' } 10000) "Media Player never reported playing"
+    $i = J media info
+    Assert ($i.app -eq 'Media Player' -and $i.title -eq 'Alarm10') "info: $($i.app) / $($i.title)"
+    N0 media pause | Out-Null; Assert (WaitFor { (J media info).status -eq 'paused' } 3000) "not paused"
+    N0 media toggle | Out-Null; Assert (WaitFor { (J media info).status -eq 'playing' } 3000) "toggle didn't resume"
+    Assert ((N0 media list) -match 'Media Player') "list"
+    N0 media info --app 'media player' | Out-Null
+    N media info --app spotify | Out-Null; Assert ($global:rc -ne 0 -and $global:err -match "no media app matching") "--app mismatch"
+    N0 media pause | Out-Null
+    Get-Process Microsoft.Media.Player -ErrorAction SilentlyContinue | Stop-Process -Force
+    $true
+}
+
+# ======================================================================== monitor input / agent autostart
+Check 'monitor input without DDC/CI is explained' { N monitor input hdmi1 | Out-Null; ($global:rc -ne 0) -and ($global:err -match 'DDC/CI') }
+Check 'monitor input rejects unknown names' { N monitor input toaster | Out-Null; ($global:rc -ne 0) -and ($global:err -match 'hdmi1') }
+Check 'agent autostart off/on' {
+    N0 agent autostart off | Out-Null
+    Assert ((N0 agent autostart) -match 'off') "not off"
+    $sw = [Diagnostics.Stopwatch]::StartNew(); N0 agent run --logon | Out-Null   # must exit at once when off
+    Assert ($sw.ElapsedMilliseconds -lt 3000) "logon start didn't exit"
+    N0 agent autostart on | Out-Null
+    (N0 agent autostart) -match 'on'
+}
 
 Write-Output ""
 Write-Output ("{0} passed, {1} failed, {2} skipped" -f $script:pass, $script:fail, $script:skip)

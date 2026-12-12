@@ -154,6 +154,12 @@ test)
         vssh 'ncmd service startup spooler manual' >/dev/null 2>&1
         r "service startup"     "$(vssh 'ncmd service status spooler --json' | grep -o '"startup": *"[a-z]*"' | tr -d ' ')" '"startup":"manual"'
         vssh 'ncmd service startup spooler auto' >/dev/null 2>&1
+        vssh 'ncmd agent stop' >/dev/null 2>&1
+        rc=0; out=$(vssh 'ncmd agent status') || rc=$?
+        r "agent status when stopped (exit 1 + hint)" "$rc $(grep -c 'ncmd agent start' <<<"$out")" "1 1"
+        vssh 'ncmd agent start' >/dev/null 2>&1
+        r "agent start over SSH" "$(vssh 'ncmd agent status' | cut -c1-13)" "agent running"
+        r "media list via agent" "$(vssh 'ncmd media list' | head -1 | cut -c1-7)" "nothing"
         r "service ambiguous name is explained" "$(vssh 'ncmd service status win 2>&1' | grep -c 'be more specific')" "1"
     }
     exit ${fails:-0}

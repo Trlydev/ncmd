@@ -103,6 +103,14 @@ pub enum Toggle {
     Toggle,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum OnOff {
+    #[value(alias = "true", alias = "yes", alias = "1")]
+    On,
+    #[value(alias = "false", alias = "no", alias = "0")]
+    Off,
+}
+
 impl Toggle {
     pub fn apply(self, current: bool) -> bool {
         match self {

@@ -128,6 +128,10 @@ Typing a NirCmd command by mistake (`ncmd setsysvolume 32768`) prints the ncmd e
 | `suspendprocess` / `resumeprocess` | `ncmd proc suspend game` / `ncmd proc resume game` |
 | `setprocessaffinity game 0 1` | `ncmd proc affinity game 0-1` |
 | `sysrefresh` / `shellrefresh` | `ncmd refresh` (`env`, `policy`, `intl`, `shell`) |
+| — | `ncmd hotkey add ctrl+alt+m vol mute` — global hotkeys for any ncmd command (`hotkey list/remove`) |
+| — | `ncmd media next` / `pause` / `toggle` / `info` (`--app spotify`) — whatever is playing |
+| — | `ncmd monitor input hdmi1` — switch monitor input over DDC/CI (no argument = show) |
+| — | `ncmd agent autostart off` — don't start the agent at logon |
 | `wait 500` | `ncmd wait 500` |
 | `script file.ncl` | `ncmd script file.txt` |
 | `loop 5 1000 …` | `ncmd repeat 5 --interval 1000 -- key volup` |

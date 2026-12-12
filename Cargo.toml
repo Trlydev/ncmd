@@ -1,6 +1,6 @@
 [package]
 name = "ncmd"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "A modern NirCmd replacement for Windows, written in Rust"
 license = "MIT"
@@ -16,6 +16,9 @@ windows-core = "0.61"
 [dependencies.windows]
 version = "0.61"
 features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Control",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",

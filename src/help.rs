@@ -34,10 +34,11 @@ const SCRIPT: &str = "Scripting";
 const DIAG: &str = "Troubleshooting";
 const SETUP: &str = "Setup";
 const SYS: &str = "Registry, services & files";
+const HOTKEYS: &str = "Hotkeys & media";
 
 /// Topics in overview order, with how many examples the overview shows for each.
 const TOPICS: &[(&str, usize)] =
-    &[(AUDIO, 6), (WIN, 7), (PROC, 5), (DISP, 7), (SYS, 6), (INPUT, 5), (CLIP, 2), (UI, 5), (SCRIPT, 3), (SETUP, 2), (DIAG, 3)];
+    &[(AUDIO, 6), (HOTKEYS, 4), (WIN, 7), (PROC, 5), (DISP, 7), (SYS, 6), (INPUT, 5), (CLIP, 2), (UI, 5), (SCRIPT, 3), (SETUP, 2), (DIAG, 3)];
 
 #[rustfmt::skip]
 static EXAMPLES: &[Ex] = &[
@@ -53,6 +54,12 @@ static EXAMPLES: &[Ex] = &[
     ex(AUDIO, "vol apps", "list apps that are playing audio"),
     ex(AUDIO, "vol mute on --mic", "mute the microphone"),
 
+    ex(HOTKEYS, "hotkey add ctrl+alt+m vol mute", "a global hotkey that runs any ncmd command"),
+    ex(HOTKEYS, "media next", "next track in whatever is playing (pause, toggle, prev, stop)"),
+    ex(HOTKEYS, "media info", "what's playing: app, title, artist, position"),
+    ex(HOTKEYS, "media pause --app spotify", "control one app, not whichever Windows picks"),
+    ex(HOTKEYS, "hotkey list", "show your hotkeys"),
+    ex(HOTKEYS, "hotkey remove ctrl+alt+m", "delete a hotkey"),
     nx(WIN, "win activate chrome", "bring a window to the front", &["win activate"], "Windows are picked by title text, class:, process:, pid:, hwnd:, active or cursor."),
     nx(WIN, "win close notepad", "close a window", &["win close"], ""),
     nx(WIN, "win min process:chrome --all", "minimize every Chrome window", &["win min"], ""),
@@ -95,6 +102,8 @@ static EXAMPLES: &[Ex] = &[
     nx(DISP, "screensaver", "start the screensaver", &["screensaver"], ""),
     ex(DISP, "keep-awake 3600 --display", "keep the PC and screen awake for an hour"),
     ex(DISP, "monitor list", "list monitors"),
+    ex(DISP, "monitor input hdmi1", "switch the monitor's input (DDC/CI): hdmi1, dp1, usbc …"),
+    ex(DISP, "monitor input", "show the current input and the ones the monitor supports"),
 
     nx(SYS, "reg set HKCU\\Software\\MyApp Count 5 --type dword", "write a registry value", &["regsetval"], "Types: sz (default), expand, dword, qword, multi, binary."),
     nx(SYS, "reg get HKCU\\Software\\MyApp Count", "read a registry value (no value name = list the key)", &[], ""),
@@ -144,6 +153,7 @@ static EXAMPLES: &[Ex] = &[
     ex(SETUP, "uninstall", "remove everything install set up"),
     ex(SETUP, "agent status", "is the desktop agent (used by SSH sessions) running?"),
     ex(SETUP, "agent start", "start the agent now (it normally starts at logon)"),
+    ex(SETUP, "agent autostart off", "don't start the agent at logon (on turns it back on)"),
 
     ex(DIAG, "diag", "system info to paste into a bug report"),
     ex(DIAG, "log show", "recent runs and errors"),

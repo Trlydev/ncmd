@@ -126,7 +126,7 @@ pub fn broadcast_env_change() {
 fn agent_command(exe: &Path) -> String {
     let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     // conhost --headless: ncmd is a console program; this keeps a console window from flashing at logon
-    format!(r#""{sysroot}\System32\conhost.exe" --headless "{}" agent run"#, exe.display())
+    format!(r#""{sysroot}\System32\conhost.exe" --headless "{}" agent run --logon"#, exe.display())
 }
 
 /// Installed by a package manager (Scoop, winget)? Then it owns the exe and PATH; we only add the agent.
@@ -200,6 +200,57 @@ pub fn install(system: bool, no_agent: bool, agent_only: bool) -> Result<()> {
     Ok(())
 }
 
+const PREFS: PCWSTR = w!(r"Software\ncmd");
+
+/// `ncmd agent autostart on|off` — per user, so it also works for an all-users install without admin
+/// (the logon entry stays; the agent exits at logon if this is off).
+pub fn autostart() -> bool {
+    open_key(HKEY_CURRENT_USER, PREFS, false)
+        .ok()
+        .map(|k| {
+            let mut v = 1u32;
+            let mut size = 4u32;
+            let r = unsafe { RegQueryValueExW(k, w!("AgentAutostart"), None, None, Some(&mut v as *mut u32 as *mut u8), Some(&mut size)) };
+            unsafe {
+                let _ = RegCloseKey(k);
+            }
+            r.is_err() || v != 0
+        })
+        .unwrap_or(true)
+}
+
+pub fn set_autostart(on: bool) -> Result<()> {
+    let k = open_key(HKEY_CURRENT_USER, PREFS, true)?;
+    let v = on as u32;
+    let r = unsafe { RegSetValueExW(k, w!("AgentAutostart"), None, REG_DWORD, Some(&v.to_le_bytes())) };
+    unsafe {
+        let _ = RegCloseKey(k);
+    }
+    r.ok()?;
+    // make sure a logon entry exists when turning it on (e.g. installed with --no-agent)
+    if on {
+        let exists = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].iter().any(|&root| {
+            open_key(root, RUN_KEY, false).ok().is_some_and(|k| {
+                let v = get_str(k, RUN_VALUE).is_some();
+                unsafe {
+                    let _ = RegCloseKey(k);
+                }
+                v
+            })
+        });
+        if !exists {
+            let exe = installed_exe().map_or_else(std::env::current_exe, Ok)?;
+            let run = open_key(HKEY_CURRENT_USER, RUN_KEY, true)?;
+            let r = set_str(run, RUN_VALUE, &agent_command(&stable_path(&exe)), REG_SZ);
+            unsafe {
+                let _ = RegCloseKey(run);
+            }
+            r?;
+        }
+    }
+    Ok(())
+}
+
 /// Start the agent at logon (Run key of the scope) and now.
 fn setup_agent(system: bool, exe: &Path) -> Result<()> {
     let root = if system { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
@@ -211,6 +262,8 @@ fn setup_agent(system: bool, exe: &Path) -> Result<()> {
     r?;
     if crate::agent::restart_from(exe) {
         println!("agent       restarted with the new version");
+    } else if !autostart() {
+        println!("agent       autostart is off (`ncmd agent autostart on`); start it with `ncmd agent start`");
     } else if crate::agent::has_desktop() {
         crate::agent::spawn_detached(exe)?;
         println!("agent       started, and starts at every logon (lets ncmd work over SSH)");

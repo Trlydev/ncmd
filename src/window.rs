@@ -220,6 +220,25 @@ pub fn force_foreground(w: HWND) -> Result<&'static str> {
             return Ok("already active");
         }
         let me = GetCurrentThreadId();
+        // Test hook (VM suite): NCMD_TEST_ACTIVATE=click|alt jumps straight to that fallback.
+        match std::env::var("NCMD_TEST_ACTIVATE").as_deref() {
+            Ok("click") => {
+                return if click_caption(w) && wait_fg(w) { Ok("title-bar click") } else { bail!("title-bar click failed") };
+            }
+            Ok("alt") => {
+                let k = |up: bool| INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT { wVk: VK_MENU, wScan: 0, dwFlags: KEYEVENTF_EXTENDEDKEY | if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, time: 0, dwExtraInfo: 0 },
+                    },
+                };
+                SendInput(&[k(false)], size_of::<INPUT>() as i32);
+                let _ = SetForegroundWindow(w);
+                SendInput(&[k(true)], size_of::<INPUT>() as i32);
+                return if wait_fg(w) { Ok("held Alt") } else { bail!("held Alt failed") };
+            }
+            _ => {}
+        }
 
         // 1. synthetic ALT (counts as "last input" for us) + attach to the foreground thread's input queue
         let alt = |flags| INPUT {
@@ -284,6 +303,34 @@ pub fn force_foreground(w: HWND) -> Result<&'static str> {
         if wait_fg(w) {
             return Ok("minimize/restore");
         }
+        // 5. Alt held DOWN during the switch (not just tapped before): Windows treats this like
+        //    the user pressing Alt+Tab.
+        let alt_key = |up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_MENU,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_EXTENDEDKEY | if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        SendInput(&[alt_key(false)], size_of::<INPUT>() as i32);
+        let _ = SetForegroundWindow(w);
+        SendInput(&[alt_key(true)], size_of::<INPUT>() as i32);
+        debug!("win: activate: held Alt -> fg=0x{:x}", GetForegroundWindow().0 as usize);
+        if wait_fg(w) {
+            return Ok("held Alt");
+        }
+
+        // 6. Last resort: click the title bar like a person would (real input always wins),
+        //    then put the mouse back.
+        if click_caption(w) && wait_fg(w) {
+            return Ok("title-bar click");
+        }
+
         let now = GetForegroundWindow();
         bail!(
             "Windows refused to bring '{}' to the front (foreground is '{}' [{}])",
@@ -291,6 +338,35 @@ pub fn force_foreground(w: HWND) -> Result<&'static str> {
             title(now),
             class(now)
         )
+    }
+}
+
+/// Click the middle of the window's title bar (top strip of its visible frame) and restore the
+/// cursor. Raises the window first so the click lands on it, not on something covering it.
+fn click_caption(w: HWND) -> bool {
+    unsafe {
+        let _ = SetWindowPos(w, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        let _ = SetWindowPos(w, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        let r = frame_rect(w);
+        if r.right - r.left < 40 || r.bottom - r.top < 10 {
+            return false;
+        }
+        // a third in from the left: clear of the icon and of the min/max/close buttons
+        let (x, y) = (r.left + (r.right - r.left) / 3, r.top + 8);
+        let probe = GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT);
+        if probe != w {
+            debug!("win: activate: title bar point is covered by 0x{:x}; not clicking", probe.0 as usize);
+            return false;
+        }
+        let mut orig = POINT::default();
+        let _ = GetCursorPos(&mut orig);
+        let _ = SetCursorPos(x, y);
+        let b = |f| INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: f, time: 0, dwExtraInfo: 0 } } };
+        SendInput(&[b(MOUSEEVENTF_LEFTDOWN), b(MOUSEEVENTF_LEFTUP)], size_of::<INPUT>() as i32);
+        crate::util::sleep_ms(30);
+        let _ = SetCursorPos(orig.x, orig.y);
+        debug!("win: activate: clicked title bar at {x},{y} -> fg=0x{:x}", GetForegroundWindow().0 as usize);
+        true
     }
 }
 
