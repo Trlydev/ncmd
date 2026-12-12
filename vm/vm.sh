@@ -9,6 +9,8 @@
 #   vm/vm.sh ui   <ncmd args...>  run ncmd in the logged-in desktop session (win, key, mouse, clip …)
 #   vm/vm.sh uie  <ncmd args...>  same, elevated
 #   vm/vm.sh shot [file.png]      screenshot of the VM display
+#   vm/vm.sh keys KEY_LEFTMETA+KEY_R …  press key combos on the VM's virtual keyboard
+#   vm/vm.sh type <text>          type ASCII text on the VM's virtual keyboard (works on any screen)
 #   vm/vm.sh snap <name> | revert <name> | snaps
 #
 # Config (env or vm/.env): NCMD_VM (libvirt domain, default win11), NCMD_VM_USER (Windows user).
@@ -76,28 +78,51 @@ setup-iso)
         curl -fsSL -o "$msi" https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/OpenSSH-Win64-v10.4.0.0.msi
     fi
     cp "$msi" "$out/cd/OpenSSH-Win64.msi"
-    xorriso -as mkisofs -quiet -J -joliet-long -V NCMD_SETUP -o "$out/ncmd-setup.iso" "$out/cd"
-    chmod 644 "$out/ncmd-setup.iso"
-    virsh change-media "$DOM" sdb "$out/ncmd-setup.iso" --insert --config $([[ $(virsh domstate "$DOM") == running ]] && echo --live) \
-        || virsh change-media "$DOM" sdb "$out/ncmd-setup.iso" --update --config
-    echo "Inserted $out/ncmd-setup.iso — in the VM open the CD drive and run SETUP.cmd"
+    # new file name each time: the running VM keeps the previous ISO open
+    iso=$out/ncmd-setup-$(date +%s).iso
+    xorriso -as mkisofs -quiet -J -joliet-long -V NCMD_SETUP -o "$iso" "$out/cd"
+    chmod 644 "$iso"
+    live=; [[ $(virsh domstate "$DOM") == running ]] && live=--live
+    virsh change-media "$DOM" sdb "$iso" --update --config $live >/dev/null
+    find "$out" -maxdepth 1 -name 'ncmd-setup-*.iso' ! -path "$iso" -delete
+    echo "Inserted $iso — in the VM run D:\\SETUP.cmd"
     ;;
 ssh)    shift; if (($#)); then vssh "$*"; else ssh "${SSHOPTS[@]}" -t "$(target)"; fi ;;
 deploy)
     (cd "$ROOT" && cargo build --release --quiet)
     scp "${SSHOPTS[@]}" -q "$EXE" "$(target):C:/ncmd/ncmd.new.exe"
+    vssh "attrib -r C:\\ncmd\\ui.ps1"
+    scp "${SSHOPTS[@]}" -q "$ROOT/vm/guest/ui.ps1" "$(target):C:/ncmd/ui.ps1"
     vssh 'move /y C:\ncmd\ncmd.new.exe C:\ncmd\ncmd.exe >nul'
     echo "deployed $(stat -c %s "$EXE") bytes"
     ;;
 run)    shift; vssh "C:\\ncmd\\ncmd.exe $(cmdline "$@")" ;;
 ui|uie)
-    el=; [[ $1 == uie ]] && el=-Elevated
+    lim=; [[ $1 == uie ]] && lim=-Elevated
     shift
     b64=$(printf 'C:\\ncmd\\ncmd.exe %s' "$(cmdline "$@")" | base64 -w0)
-    vssh "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\ncmd\\ui.ps1 $el -B64 $b64"
+    vssh "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\ncmd\\ui.ps1 $lim -B64 $b64"
     ;;
 uicmd)  # raw command line in the desktop session
     shift; vssh "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\ncmd\\ui.ps1 -B64 $(printf '%s' "$*" | base64 -w0)" ;;
+keys)   shift; for combo in "$@"; do virsh send-key "$DOM" --holdtime 60 ${combo//+/ } </dev/null >/dev/null; sleep 0.15; done ;;
+type)
+    shift
+    # one virsh process reads all send-key commands (spawning virsh per key is slow and eats stdin)
+    python3 -I - "$*" <<'PY' | sed "s/^/send-key $DOM --holdtime 20 /" | virsh -q >/dev/null
+import sys
+plain = {c: 'KEY_' + c.upper() for c in 'abcdefghijklmnopqrstuvwxyz0123456789'}
+plain.update({' ': 'KEY_SPACE', '-': 'KEY_MINUS', '=': 'KEY_EQUAL', '[': 'KEY_LEFTBRACE', ']': 'KEY_RIGHTBRACE',
+              '\\': 'KEY_BACKSLASH', ';': 'KEY_SEMICOLON', "'": 'KEY_APOSTROPHE', '`': 'KEY_GRAVE', ',': 'KEY_COMMA',
+              '.': 'KEY_DOT', '/': 'KEY_SLASH', '\n': 'KEY_ENTER', '\t': 'KEY_TAB'})
+shifted = dict(zip('~!@#$%^&*()_+{}|:"<>?', '`1234567890-=[]\\;\',./'))
+for c in sys.argv[1]:
+    if c in plain: print(plain[c])
+    elif c.isupper(): print('KEY_LEFTSHIFT KEY_' + c)
+    elif c in shifted: print('KEY_LEFTSHIFT ' + plain[shifted[c]])
+    else: sys.exit(f"vm.sh type: can't type {c!r}")
+PY
+    ;;
 shot)
     f=${2:-$ROOT/target/vm/screen.png}; mkdir -p "$(dirname "$f")"
     virsh screenshot "$DOM" "$f.tmp" >/dev/null

@@ -132,3 +132,19 @@ rustup target add x86_64-pc-windows-gnu
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 (`cargo zigbuild --target x86_64-pc-windows-gnu` also works without mingw.)
+
+## Testing
+* **Unit tests** (parsers etc.) run on Linux under Wine: `cargo test` (`.cargo/config.toml` sets the
+  Windows target and `runner = "wine"`).
+* **Real Windows**: a libvirt VM driven by [`vm/vm.sh`](vm/vm.sh). One-time setup: `vm/vm.sh setup-iso`,
+  then run `D:\SETUP.cmd` in the VM (installs OpenSSH, creates the local admin `ncmd` with auto-logon,
+  disables sleep/lock/auto-updates). Put `NCMD_VM_USER=ncmd` in `vm/.env`.
+  ```
+  vm/vm.sh deploy                 # build release + copy to C:\ncmd
+  vm/vm.sh run vol get            # over SSH (no desktop): audio, registry, services, power …
+  vm/vm.sh ui  win list           # inside the logged-in desktop session (window, input, clipboard …)
+  vm/vm.sh uie key win+r          # same, elevated
+  vm/vm.sh shot                   # screenshot of the VM display -> target/vm/screen.png
+  vm/vm.sh revert ncmd-ready      # back to the clean, logged-in snapshot in seconds
+  ```
+  Host firewall: if UFW is active, `sudo ufw allow in on virbr0` (otherwise the VM gets no DHCP lease).
