@@ -176,6 +176,18 @@ Bad arguments are logged as errors, so typos from hotkey tools (AutoHotkey, etc.
 * `vol default` and `vol app` use undocumented-but-stable Windows APIs (same as EarTrumpet, SoundSwitch, NirCmd).
 * `vol app …` only sees apps that have opened an audio stream.
 
+## Code layout
+```
+src/main.rs     entry point, command definitions, dispatch
+src/cli/        help (overview, examples, NirCmd lookup)
+src/common/     logging, utilities, COM setup
+src/agent/      desktop agent for SSH (relay) and install / uninstall
+src/devices/    audio, display (monitors, brightness, input), keyboard & mouse, media
+src/desktop/    windows, hotkeys, shell (shortcuts, recycle bin, play), clipboard / dialogs / screenshots
+src/system/     processes, power, registry & INI, services
+vm/             Windows test VM tooling and the smoke test
+```
+
 ## Releasing
 Bump `version` in Cargo.toml, commit, then `git tag v<version> && git push --tags`. The release
 workflow builds `ncmd.exe`, attaches it to a GitHub release and updates `bucket/ncmd.json` (Scoop).

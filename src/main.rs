@@ -1,24 +1,20 @@
 #![doc = "ncmd — a modern NirCmd replacement for Windows."]
 
 #[macro_use]
-mod log;
+mod common;
 mod agent;
-mod audio;
-mod com;
-mod display;
-mod help;
-mod hotkey;
-mod input;
-mod install;
-mod media;
-mod misc;
-mod power;
-mod process;
-mod reg;
-mod service;
-mod shell;
-mod util;
-mod window;
+mod cli;
+mod desktop;
+mod devices;
+mod system;
+
+// Flat aliases so every module can say crate::util, crate::window, … regardless of folder.
+use agent::install;
+use cli::help;
+use common::{com, log, util};
+use desktop::{hotkey, misc, shell, window};
+use devices::{audio, display, input, media};
+use system::{power, process, reg, service};
 
 use std::io::Read;
 use std::process::ExitCode;
