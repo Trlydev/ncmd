@@ -6,6 +6,8 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $OutputEncoding = [Text.Encoding]::UTF8
 $env:NCMD_LOG_FILE = 'C:\ncmd\run\smoke.log'
+$env:NCMD_VERBOSE = '1'   # full API trace goes to the log; failures print the relevant lines
+Remove-Item $env:NCMD_LOG_FILE -ErrorAction SilentlyContinue
 $tmp = "C:\ncmd\run\smoke"
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $tmp | Out-Null
@@ -185,7 +187,21 @@ Check 'win selectors' {
     }
     $true
 }
-Check 'win activate' { [W]::GetForegroundWindow() | Out-Null; N0 win activate $T | Out-Null; WaitFor { [W]::GetForegroundWindow() -eq $A } }
+Check 'win activate' {
+    N0 win activate $T | Out-Null
+    if (WaitFor { [W]::GetForegroundWindow() -eq $A }) { return $true }
+    $fg = [W]::GetForegroundWindow()
+    throw "foreground is 0x{0:x} '{1}'; trace: {2}" -f $fg.ToInt64(), [W]::Text($fg), (($global:err -split "`n" | Select-String 'activate') -join ' / ')
+}
+foreach ($fly in @(@('Search', 'win+s'), @('Start', 'win'))) {
+    Check "win activate over $($fly[0]) flyout" {
+        N0 key $fly[1] | Out-Null
+        Assert (WaitFor { $f = [W]::GetForegroundWindow(); $f -ne $A -and ((N win info active) -match 'CoreWindow') } 4000) "$($fly[0]) did not open"
+        N0 win activate $T | Out-Null
+        if (WaitFor { [W]::GetForegroundWindow() -eq $A }) { return $true }
+        throw "foreground is '{0}'" -f [W]::Text([W]::GetForegroundWindow())
+    }
+}
 Check 'win move (visible frame)' { N0 win move $T 200 150 | Out-Null; $r = [W]::Frame($A); ($r.L -eq 200) -and ($r.T -eq 150) }
 Check 'win resize' { N0 win resize $T 640 480 | Out-Null; $r = [W]::Frame($A); (($r.R - $r.L) -eq 640) -and (($r.B - $r.T) -eq 480) }
 Check 'win set-pos' { N0 win set-pos $T 10 20 300 250 | Out-Null; $r = [W]::Frame($A); "$($r.L) $($r.T) $($r.R - $r.L) $($r.B - $r.T)" -eq '10 20 300 250' }

@@ -172,37 +172,119 @@ pub fn resolve(sel: &Sel, hidden: bool) -> Result<Vec<HWND>> {
     Ok(v)
 }
 
-/// Windows blocks SetForegroundWindow from background processes; NirCmd's `win activate`
-/// often just flashes the taskbar. Use the input-attach + synthetic-ALT workaround.
-pub fn force_foreground(w: HWND) {
+/// Start menu, Search, Action/notification center, Widgets: immersive shell windows.
+fn is_shell_flyout(w: HWND) -> bool {
+    if class(w) != "Windows.UI.Core.CoreWindow" {
+        return false;
+    }
+    let names = process::name_map();
+    names.get(&pid(w)).is_some_and(|n| {
+        matches!(
+            norm_exe(n).as_str(),
+            "searchhost" | "searchapp" | "startmenuexperiencehost" | "shellexperiencehost" | "widgets"
+        )
+    })
+}
+
+fn is_fg(w: HWND) -> bool {
+    // the foreground may briefly be an owned popup of `w`; compare root windows
+    unsafe { GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) == GetAncestor(w, GA_ROOTOWNER) }
+}
+
+fn wait_fg(w: HWND) -> bool {
+    for _ in 0..10 {
+        if is_fg(w) {
+            return true;
+        }
+        crate::util::sleep_ms(15);
+    }
+    false
+}
+
+/// Windows only lets the foreground process (or one that just got input) change the foreground
+/// window; NirCmd's `win activate` often just flashes the taskbar. Try progressively stronger
+/// workarounds until the window really is in front. Returns which method worked.
+pub fn force_foreground(w: HWND) -> Result<&'static str> {
     unsafe {
         if IsIconic(w).as_bool() {
             let _ = ShowWindow(w, SW_RESTORE);
         }
-        let fg = GetForegroundWindow();
+        let prev = GetForegroundWindow();
+        if prev == w {
+            return Ok("already active");
+        }
         let me = GetCurrentThreadId();
-        let fg_thread = GetWindowThreadProcessId(fg, None);
+
+        // 1. synthetic ALT (counts as "last input" for us) + attach to the foreground thread's input queue
         let alt = |flags| INPUT {
             r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT { wVk: VK_MENU, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 },
-            },
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_MENU, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
         };
         SendInput(&[alt(KEYBD_EVENT_FLAGS(0)), alt(KEYEVENTF_KEYUP)], size_of::<INPUT>() as i32);
+        let fg_thread = GetWindowThreadProcessId(prev, None);
         let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
-        let bt = BringWindowToTop(w);
+        let _ = BringWindowToTop(w);
         let sf = SetForegroundWindow(w).as_bool();
         if attached {
             let _ = AttachThreadInput(me, fg_thread, false);
         }
-        let now = GetForegroundWindow();
-        debug!(
-            "win: activate 0x{:x}: prev fg=0x{:x} attached={attached} BringWindowToTop={bt:?} SetForegroundWindow={sf} now fg=0x{:x} ({})",
-            w.0 as usize, fg.0 as usize, now.0 as usize, if now == w { "OK" } else { "FAILED" }
-        );
-        if now != w {
-            warn!("activate: Windows refused to change the foreground window to 0x{:x}", w.0 as usize);
+        debug!("win: activate 0x{:x}: prev fg=0x{:x} ({}) attached={attached} SetForegroundWindow={sf}", w.0 as usize, prev.0 as usize, class(prev));
+        if wait_fg(w) {
+            return Ok("alt+attach");
         }
+
+        // 2. A shell flyout (Start, Search, notification center …) keeps the foreground and refuses
+        //    every API; it only lets go when dismissed. Press Esc on it (as a user would), then retry.
+        let fg = GetForegroundWindow();
+        if is_shell_flyout(fg) {
+            debug!("win: activate: foreground is a shell flyout ({}) -> sending Esc", title(fg));
+            let esc = |flags| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_ESCAPE, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+            };
+            SendInput(&[esc(KEYBD_EVENT_FLAGS(0)), esc(KEYEVENTF_KEYUP)], size_of::<INPUT>() as i32);
+            for _ in 0..20 {
+                if GetForegroundWindow() != fg {
+                    break;
+                }
+                crate::util::sleep_ms(15);
+            }
+            let fg_thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
+            let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
+            let _ = BringWindowToTop(w);
+            let sf = SetForegroundWindow(w).as_bool();
+            if attached {
+                let _ = AttachThreadInput(me, fg_thread, false);
+            }
+            debug!("win: activate: after dismissing flyout attached={attached} SetForegroundWindow={sf}");
+            if wait_fg(w) {
+                return Ok("dismiss flyout + attach");
+            }
+        }
+
+        // 3. SwitchToThisWindow: what Alt+Tab uses; works when the shell's own flyouts
+        //    (Start, Search, Action Center) are in front and refuse the attach.
+        SwitchToThisWindow(w, true);
+        debug!("win: activate: SwitchToThisWindow -> fg=0x{:x}", GetForegroundWindow().0 as usize);
+        if wait_fg(w) {
+            return Ok("SwitchToThisWindow");
+        }
+
+        // 4. minimize + restore: the restore animation activates the window via the shell
+        let _ = ShowWindow(w, SW_MINIMIZE);
+        let _ = ShowWindow(w, SW_RESTORE);
+        let _ = SetForegroundWindow(w);
+        debug!("win: activate: minimize/restore -> fg=0x{:x}", GetForegroundWindow().0 as usize);
+        if wait_fg(w) {
+            return Ok("minimize/restore");
+        }
+        let now = GetForegroundWindow();
+        bail!(
+            "Windows refused to bring '{}' to the front (foreground is '{}' [{}])",
+            title(w),
+            title(now),
+            class(now)
+        )
     }
 }
 

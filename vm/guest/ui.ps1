@@ -42,10 +42,14 @@ try {
         Start-Sleep -Milliseconds 30
     }
     $code = [int]((Get-Content "$dir\code.txt" -Raw).Trim())
-    $stdout = [Console]::OpenStandardOutput()
-    $b = [IO.File]::ReadAllBytes("$dir\out.txt"); $stdout.Write($b, 0, $b.Length); $stdout.Flush()
-    $stderr = [Console]::OpenStandardError()
-    $b = [IO.File]::ReadAllBytes("$dir\err.txt"); $stderr.Write($b, 0, $b.Length); $stderr.Flush()
+    # Shared read: a program the command launched (start "" app.exe) may have inherited these handles.
+    function Relay([string]$path, $to) {
+        $f = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite, Delete')
+        try { $f.CopyTo($to) } finally { $f.Dispose() }
+        $to.Flush()
+    }
+    Relay "$dir\out.txt" ([Console]::OpenStandardOutput())
+    Relay "$dir\err.txt" ([Console]::OpenStandardError())
 } finally {
     if ($name) { Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue }
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue

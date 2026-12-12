@@ -5,6 +5,7 @@ mod log;
 mod audio;
 mod com;
 mod display;
+mod help;
 mod input;
 mod misc;
 mod power;
@@ -29,7 +30,8 @@ use util::{Toggle, print_json};
     after_help = "Window selectors: active | cursor | title:<text> | exact:<title> | class:<name> | \
                   process:<exe> | pid:<n> | hwnd:<0x..> | <text> (= title substring)\n\
                   Exit code: 0 ok, 1 error; `msgbox`/`proc exists`/`win exists` use it as a result.",
-    allow_negative_numbers = true
+    allow_negative_numbers = true,
+    disable_help_subcommand = true
 )]
 struct Cli {
     /// JSON output for list/query commands
@@ -44,6 +46,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Examples by topic; `help <command>`, `help <keyword>`, `help <nircmd command>`
+    Help {
+        /// Command (`vol`, `win move`), keyword (`brightness`) or NirCmd command (`setsysvolume`)
+        topic: Vec<String>,
+    },
     /// System / device / per-app volume (replaces setsysvolume, mutesysvolume, setappvolume, setdefaultsounddevice …)
     #[command(subcommand, visible_alias = "audio")]
     Vol(VolCmd),
@@ -286,10 +293,15 @@ enum WinCmd {
     Close(Target),
     /// Kill the owning process
     Kill(Target),
+    /// Minimize
     Min(Target),
+    /// Maximize
     Max(Target),
+    /// Restore from minimized / maximized
     Restore(Target),
+    /// Hide (stays running; `win show` brings it back)
     Hide(Target),
+    /// Show a hidden window
     Show(Target),
     /// Flash the taskbar button
     Flash {
@@ -432,6 +444,7 @@ enum MonitorCmd {
 
 #[derive(Subcommand)]
 enum BrightnessCmd {
+    /// Print brightness of each controllable display
     Get {
         #[arg(long, short)]
         monitor: Option<usize>,
@@ -527,10 +540,12 @@ enum MouseCmd {
         #[arg(long)]
         restore: bool,
     },
+    /// Press a button without releasing it
     Down {
         #[arg(value_enum, default_value = "left")]
         button: input::Button,
     },
+    /// Release a button
     Up {
         #[arg(value_enum, default_value = "left")]
         button: input::Button,
@@ -582,6 +597,7 @@ enum ClipCmd {
     FromFile { path: String },
     /// Write clipboard text to a file
     ToFile { path: String },
+    /// Empty the clipboard
     Clear,
 }
 
@@ -660,6 +676,7 @@ pub fn run_args(args: &[String], json: bool) -> Result<i32> {
 
 fn dispatch(cmd: Cmd, json: bool) -> Result<i32> {
     match cmd {
+        Cmd::Help { topic } => help::help(&topic),
         Cmd::Vol(v) => match v {
             VolCmd::Get(d) => {
                 let s = audio::get(d.mic, d.device.as_deref())?;
@@ -745,7 +762,8 @@ fn dispatch(cmd: Cmd, json: bool) -> Result<i32> {
                 }
                 WinCmd::Exists(t) => Ok(if targets(&t, false).is_ok() { 0 } else { 1 }),
                 WinCmd::Activate(t) => each(&t, |w| {
-                    window::force_foreground(w);
+                    let how = window::force_foreground(w)?;
+                    debug!("win: activated via {how}");
                     Ok(())
                 }),
                 WinCmd::Close(t) => each(&t, window::close),
@@ -1121,10 +1139,18 @@ fn main() -> ExitCode {
         );
     }
     let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.is_empty() {
+        help::overview();
+        return ExitCode::SUCCESS;
+    }
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(e) => {
             log::init(false);
+            if e.kind() == clap::error::ErrorKind::InvalidSubcommand && help::explain_unknown(&raw) {
+                error!("bad arguments {raw:?}: NirCmd command name");
+                return ExitCode::from(2);
+            }
             if e.use_stderr() {
                 error!("bad arguments {raw:?}: {}", e.to_string().lines().next().unwrap_or(""));
             }

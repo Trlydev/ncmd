@@ -8,7 +8,7 @@ day-to-day commands and fixes the ones that stopped working well on modern Windo
 | Problem in NirCmd | ncmd |
 |---|---|
 | Coordinates wrong on high-DPI / mixed-DPI setups | Per-monitor-v2 DPI aware (manifest + runtime), all coordinates are physical pixels |
-| `win activate` often only flashes the taskbar | Foreground-lock workaround (input attach + synthetic Alt) |
+| `win activate` often only flashes the taskbar | Foreground-lock workarounds (input attach + synthetic Alt, dismisses an open Start/Search flyout, Alt-Tab style switch); exits 1 if Windows still refuses |
 | `win move/setsize` off by ~7 px (invisible Win10/11 borders) | Positions the *visible* frame using DWM extended frame bounds |
 | `win …` hits invisible UWP "ghost" windows | Cloaked windows are skipped |
 | Volume uses the legacy 0–65535 mixer scale | Core Audio, percent, any device, mic side too |
@@ -19,6 +19,15 @@ day-to-day commands and fixes the ones that stopped working well on modern Windo
 | `standby` hibernates, or does nothing on Modern Standby laptops | Correct `SetSuspendState` call; S0ix machines enter standby through display-off |
 | Clipboard silently fails when another app holds it | Retries |
 | `sendkeypress` limited / layout-dependent | Named keys, media keys, F1–F24, and `type` sends any Unicode (emoji, CJK) |
+
+## Getting help
+```
+ncmd                       # one-screen overview with examples, grouped by topic
+ncmd help win              # every option of a command, plus examples
+ncmd help brightness       # search by keyword
+ncmd help setsysvolume     # "what do I use instead of this NirCmd command?"
+```
+Typing a NirCmd command by mistake (`ncmd setsysvolume 32768`) prints the ncmd equivalent.
 
 ## Command map
 
