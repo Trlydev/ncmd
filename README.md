@@ -20,6 +20,26 @@ day-to-day commands and fixes the ones that stopped working well on modern Windo
 | Clipboard silently fails when another app holds it | Retries |
 | `sendkeypress` limited / layout-dependent | Named keys, media keys, F1–F24, and `type` sends any Unicode (emoji, CJK) |
 
+## Install
+```
+ncmd install        # copies ncmd, adds it to PATH, starts the desktop agent at logon
+ncmd uninstall      # removes all of that again
+```
+No prompts. From a normal terminal it installs just for you (`%LOCALAPPDATA%\Programs\ncmd`, user
+PATH, no admin needed). From an elevated terminal — or over SSH as an admin, which is already
+elevated — it installs for all users (`Program Files`, system PATH). SSH sessions only see the
+system PATH, so use the elevated install if you want `ncmd` over SSH.
+
+### Using ncmd over SSH
+An SSH session has no desktop, so commands like `win`, `key`, `mouse`, `clip`, `screenshot`,
+`msgbox` or `exec` can't work there directly. `ncmd install` starts a small **agent** in your desktop
+session at every logon; when ncmd notices it has no desktop, it finds your logged-in session by
+itself and hands the command to the agent, which runs it and sends back output and exit code
+(~30 ms; ~12 ms when run directly). Commands that don't need the desktop (`vol`, `proc`, `shutdown` …) run directly.
+* Only your own account can talk to your agent (pipe ACL + the client checks the agent's owner).
+* `ncmd agent status` / `agent start` / `agent stop`; `NCMD_NO_RELAY=1` disables relaying.
+* Updating over SSH (`ncmd install` with a newer exe) restarts the agent with the new version.
+
 ## Getting help
 ```
 ncmd                       # one-screen overview with examples, grouped by topic
@@ -154,6 +174,6 @@ cargo build --release --target x86_64-pc-windows-gnu
   vm/vm.sh ui  win list           # inside the logged-in desktop session (window, input, clipboard …)
   vm/vm.sh uie key win+r          # same, elevated
   vm/vm.sh shot                   # screenshot of the VM display -> target/vm/screen.png
-  vm/vm.sh revert ncmd-ready      # back to the clean, logged-in snapshot in seconds
+  vm/vm.sh revert ready           # back to the clean, logged-in snapshot (agent installed) in seconds
   ```
   Host firewall: if UFW is active, `sudo ufw allow in on virbr0` (otherwise the VM gets no DHCP lease).

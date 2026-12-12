@@ -125,7 +125,13 @@ pub fn resolve(sel: &Sel, hidden: bool) -> Result<Vec<HWND>> {
         Ok(vec![w])
     };
     match sel {
-        Sel::Active => return one(unsafe { GetForegroundWindow() }),
+        Sel::Active => {
+            let w = unsafe { GetForegroundWindow() };
+            if w.is_invalid() {
+                bail!("no window is active right now (nothing has focus)");
+            }
+            return one(w);
+        }
         Sel::Cursor => unsafe {
             let mut p = POINT::default();
             GetCursorPos(&mut p)?;

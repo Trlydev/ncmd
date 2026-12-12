@@ -32,10 +32,11 @@ const CLIP: &str = "Clipboard";
 const UI: &str = "Messages, sound & screen";
 const SCRIPT: &str = "Scripting";
 const DIAG: &str = "Troubleshooting";
+const SETUP: &str = "Setup";
 
 /// Topics in overview order, with how many examples the overview shows for each.
 const TOPICS: &[(&str, usize)] =
-    &[(AUDIO, 6), (WIN, 7), (PROC, 5), (DISP, 7), (INPUT, 5), (CLIP, 2), (UI, 5), (SCRIPT, 3), (DIAG, 3)];
+    &[(AUDIO, 6), (WIN, 7), (PROC, 5), (DISP, 7), (INPUT, 5), (CLIP, 2), (UI, 5), (SCRIPT, 3), (SETUP, 2), (DIAG, 3)];
 
 #[rustfmt::skip]
 static EXAMPLES: &[Ex] = &[
@@ -120,6 +121,11 @@ static EXAMPLES: &[Ex] = &[
     nx(SCRIPT, "repeat 5 -- key volup", "repeat a command (--interval ms)", &["loop"], ""),
     nx(SCRIPT, "script tasks.txt", "run commands from a file, one per line", &["script"], ""),
     ex(SCRIPT, "win list --json", "machine-readable output for any list/query"),
+
+    ex(SETUP, "install", "put ncmd on PATH; makes it work over SSH too (no prompts)"),
+    ex(SETUP, "uninstall", "remove everything install set up"),
+    ex(SETUP, "agent status", "is the desktop agent (used by SSH sessions) running?"),
+    ex(SETUP, "agent start", "start the agent now (it normally starts at logon)"),
 
     ex(DIAG, "diag", "system info to paste into a bug report"),
     ex(DIAG, "log show", "recent runs and errors"),

@@ -4,10 +4,10 @@
 #   vm/vm.sh start | stop | kill | status | ip | view
 #   vm/vm.sh setup-iso            build the one-time guest setup CD and insert it
 #   vm/vm.sh ssh [cmd...]         shell / run a cmd.exe command line in the VM
-#   vm/vm.sh deploy               cargo build --release, copy ncmd.exe to C:\ncmd
+#   vm/vm.sh deploy               cargo build --release, copy to C:\ncmd, `ncmd install` (updates the agent)
 #   vm/vm.sh run  <ncmd args...>  run ncmd over SSH (no desktop: audio, registry, power, proc …)
-#   vm/vm.sh ui   <ncmd args...>  run ncmd in the logged-in desktop session (win, key, mouse, clip …)
-#   vm/vm.sh uie  <ncmd args...>  same, elevated
+#   vm/vm.sh ui   <ncmd args...>  run the installed ncmd over SSH; desktop commands go through its agent
+#   vm/vm.sh uie  <ncmd args...>  run ncmd elevated inside the desktop session
 #   vm/vm.sh test [filter]        deploy, then run the smoke test (vm/guest/smoke.ps1) in the desktop session
 #   vm/vm.sh shot [file.png]      screenshot of the VM display
 #   vm/vm.sh keys KEY_LEFTMETA+KEY_R …  press key combos on the VM's virtual keyboard
@@ -94,12 +94,14 @@ deploy)
     scp "${SSHOPTS[@]}" -q "$EXE" "$(target):C:/ncmd/ncmd.new.exe"
     vssh "attrib -r C:\\ncmd\\ui.ps1"
     scp "${SSHOPTS[@]}" -q "$ROOT/vm/guest/ui.ps1" "$(target):C:/ncmd/ui.ps1"
-    vssh 'move /y C:\ncmd\ncmd.new.exe C:\ncmd\ncmd.exe >nul'
+    vssh 'move /y C:\ncmd\ncmd.new.exe C:\ncmd\ncmd.exe >nul && C:\ncmd\ncmd.exe install >nul'
     echo "deployed $(stat -c %s "$EXE") bytes"
     ;;
 run)    shift; vssh "C:\\ncmd\\ncmd.exe $(cmdline "$@")" ;;
-ui|uie)
-    lim=; [[ $1 == uie ]] && lim=-Elevated
+ui)     # the installed ncmd relays desktop commands to its agent in the logged-in session
+    shift; vssh "ncmd $(cmdline "$@")" ;;
+uie)    # elevated, inside the desktop session (one-shot scheduled task, ~2-3 s)
+    lim=-Elevated
     shift
     b64=$(printf 'C:\\ncmd\\ncmd.exe %s' "$(cmdline "$@")" | base64 -w0)
     vssh "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\ncmd\\ui.ps1 $lim -Timeout ${NCMD_UI_TIMEOUT:-60} -B64 $b64"
@@ -130,7 +132,19 @@ test)
     # Windows PowerShell 5.1 reads BOM-less scripts as ANSI: prepend a UTF-8 BOM
     { printf '\xEF\xBB\xBF'; cat "$ROOT/vm/guest/smoke.ps1"; } > "$ROOT/target/vm/smoke.ps1"
     scp "${SSHOPTS[@]}" -q "$ROOT/target/vm/smoke.ps1" "$(target):C:/ncmd/smoke.ps1"
-    NCMD_UI_TIMEOUT=600 "$0" uicmd "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\ncmd\\smoke.ps1${2:+ -Only $2}"
+    NCMD_UI_TIMEOUT=600 "$0" uicmd "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\ncmd\\smoke.ps1${2:+ -Only $2}" || fails=$?
+    # SSH relay: plain `ncmd` in an SSH session, desktop commands answered by the agent
+    [[ -z ${2:-} || ssh == *${2}* ]] && {
+        r() { if [[ $2 == "$3" ]]; then echo "PASS  ssh: $1"; else echo "FAIL  ssh: $1 -- got [$2] want [$3]"; fails=$((${fails:-0}+1)); fi; }
+        r "agent status"        "$(vssh 'ncmd agent status' | cut -c1-24)" "agent running in session"
+        vssh 'ncmd clip set "relay ✓ 日本"' >/dev/null
+        r "clip round trip"     "$(vssh 'ncmd clip get')" "relay ✓ 日本"
+        r "stdin"               "$(echo piped | vssh 'ncmd clip set - && ncmd clip get' | tr -d '\r\n')" "piped"
+        rc=0; vssh 'ncmd win exists nosuch-window-xyz' >/dev/null || rc=$?; r "exit code passes through" "$rc" "1"
+        r "real desktop seen"   "$(vssh 'ncmd win list' | grep -c 'Program Manager')" "1"
+        r "local cmd not relayed" "$(vssh 'ncmd -v proc exists explorer 2>&1' | grep -c relaying || true)" "0"
+    }
+    exit ${fails:-0}
     ;;
 shot)
     f=${2:-$ROOT/target/vm/screen.png}; mkdir -p "$(dirname "$f")"

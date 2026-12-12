@@ -2,11 +2,13 @@
 
 #[macro_use]
 mod log;
+mod agent;
 mod audio;
 mod com;
 mod display;
 mod help;
 mod input;
+mod install;
 mod misc;
 mod power;
 mod process;
@@ -51,6 +53,25 @@ enum Cmd {
         /// Command (`vol`, `win move`), keyword (`brightness`) or NirCmd command (`setsysvolume`)
         topic: Vec<String>,
     },
+    /// Install ncmd: copy it, add it to PATH, start the desktop agent at logon (no prompts).
+    /// From an elevated terminal (e.g. SSH as admin) it installs for all users — needed for SSH,
+    /// which only sees the system PATH; otherwise just for you, without admin rights.
+    Install {
+        /// Force an all-users install (Program Files, system PATH); needs an elevated terminal
+        #[arg(long, conflicts_with = "user")]
+        system: bool,
+        /// Force a per-user install (no admin needed, but not on PATH for SSH sessions)
+        #[arg(long)]
+        user: bool,
+        /// Don't install the agent (ncmd then only works in desktop sessions)
+        #[arg(long)]
+        no_agent: bool,
+    },
+    /// Remove what `ncmd install` set up (every install found; all-users needs an elevated terminal)
+    Uninstall,
+    /// The desktop agent that runs commands for SSH sessions: status / stop
+    #[command(subcommand)]
+    Agent(AgentCmd),
     /// System / device / per-app volume (replaces setsysvolume, mutesysvolume, setappvolume, setdefaultsounddevice …)
     #[command(subcommand, visible_alias = "audio")]
     Vol(VolCmd),
@@ -183,6 +204,19 @@ enum Cmd {
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum AgentCmd {
+    /// Run the agent in this desktop session (started by `ncmd install` at logon)
+    #[command(hide = true)]
+    Run,
+    /// Is an agent reachable from here?
+    Status,
+    /// Stop your agent
+    Stop,
+    /// Start the agent now (it normally starts at logon)
+    Start,
 }
 
 // ------------------------------------------------------------------ vol
@@ -666,7 +700,7 @@ fn read_input(src: &str) -> Result<String> {
 pub fn run_args(args: &[String], json: bool) -> Result<i32> {
     debug!("nested command: {args:?}");
     let cli = Cli::try_parse_from(std::iter::once("ncmd".to_string()).chain(args.iter().cloned()))?;
-    let r = dispatch(cli.cmd, json || cli.json);
+    let r = dispatch(cli.cmd, json || cli.json, args);
     match &r {
         Ok(c) => debug!("nested command {args:?} -> exit {c}"),
         Err(e) => error!("nested command {args:?} failed: {e:#}"),
@@ -674,8 +708,60 @@ pub fn run_args(args: &[String], json: bool) -> Result<i32> {
     r
 }
 
-fn dispatch(cmd: Cmd, json: bool) -> Result<i32> {
+/// Commands that only work with an interactive desktop; from SSH they are relayed to the agent.
+fn needs_desktop(c: &Cmd) -> bool {
+    matches!(
+        c,
+        Cmd::Win(_)
+            | Cmd::Exec(_)
+            | Cmd::Monitor(_)
+            | Cmd::Brightness(_)
+            | Cmd::SetDisplay(_)
+            | Cmd::Lock
+            | Cmd::Screensaver
+            | Cmd::Key(_)
+            | Cmd::Type { .. }
+            | Cmd::Mouse(_)
+            | Cmd::Clip(_)
+            | Cmd::Speak { .. }
+            | Cmd::Msgbox(_)
+            | Cmd::Confirm { .. }
+            | Cmd::Notify { .. }
+            | Cmd::Beep { .. }
+            | Cmd::Screenshot(_)
+            | Cmd::GetPixel { .. }
+            | Cmd::Diag
+    )
+}
+
+fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
+    if needs_desktop(&cmd) && !agent::relayed() && std::env::var_os("NCMD_NO_RELAY").is_none() && !agent::has_desktop() {
+        return agent::relay(args);
+    }
     match cmd {
+        Cmd::Install { system, user, no_agent } => {
+            install::install(system || (!user && util::is_elevated()), no_agent)?
+        }
+        Cmd::Uninstall => install::uninstall()?,
+        Cmd::Agent(a) => match a {
+            AgentCmd::Run => agent::serve()?,
+            AgentCmd::Status => println!("{}", agent::status()?),
+            AgentCmd::Stop => agent::stop()?,
+            AgentCmd::Start => {
+                if let Ok(st) = agent::status() {
+                    println!("{st}");
+                    return Ok(0);
+                }
+                let exe = install::installed_exe().unwrap_or(std::env::current_exe()?);
+                if agent::has_desktop() {
+                    agent::spawn_detached(&exe)?;
+                    println!("agent started ({})", exe.display());
+                } else {
+                    let s = agent::start_in_desktop(&exe)?;
+                    println!("agent started in desktop session {s} ({})", exe.display());
+                }
+            }
+        },
         Cmd::Help { topic } => help::help(&topic),
         Cmd::Vol(v) => match v {
             VolCmd::Get(d) => {
@@ -1162,7 +1248,7 @@ fn main() -> ExitCode {
     debug!("dpi awareness: {}", util::dpi_awareness());
     let _com = com::Com::init();
     let start = std::time::Instant::now();
-    let r = dispatch(cli.cmd, cli.json);
+    let r = dispatch(cli.cmd, cli.json, &raw);
     let ms = start.elapsed().as_millis();
     match r {
         Ok(code) => {
