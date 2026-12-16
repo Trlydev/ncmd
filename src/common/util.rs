@@ -138,6 +138,42 @@ pub fn stdio_not_inheritable() {
     }
 }
 
+/// Prompt on stderr and read a line without echoing it (falls back to a plain line from stdin
+/// when input is piped).
+pub fn read_password(prompt: &str) -> anyhow::Result<String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    use windows::Win32::System::Console::*;
+    let tty = std::io::stdin().is_terminal();
+    let mut restore = None;
+    if tty {
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
+        unsafe {
+            if let Ok(h) = GetStdHandle(STD_INPUT_HANDLE) {
+                let mut m = CONSOLE_MODE::default();
+                if GetConsoleMode(h, &mut m).is_ok() {
+                    let _ = SetConsoleMode(h, m & !ENABLE_ECHO_INPUT);
+                    restore = Some((h, m));
+                }
+            }
+        }
+    }
+    let mut line = String::new();
+    let r = std::io::stdin().lock().read_line(&mut line);
+    if let Some((h, m)) = restore {
+        unsafe {
+            let _ = SetConsoleMode(h, m);
+        }
+        eprintln!();
+    }
+    r?;
+    let p = line.trim_end_matches(['\r', '\n']).to_string();
+    if p.is_empty() {
+        anyhow::bail!("no password given (or pass it with --password)");
+    }
+    Ok(p)
+}
+
 /// Running with an elevated (administrator) token?
 pub fn is_elevated() -> bool {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};

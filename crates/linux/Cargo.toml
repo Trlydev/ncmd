@@ -1,0 +1,18 @@
+[package]
+name = "ncmd-linux"
+version = "0.5.0"
+edition = "2024"
+description = "Control Windows PCs running ncmd from Linux, over the LAN (no SSH)"
+license = "MIT"
+
+[[bin]]
+name = "ncmd"
+path = "src/main.rs"
+
+[dependencies]
+ncmd-proto = { path = "../proto" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+if-addrs = "0.13"
+rpassword = "7"

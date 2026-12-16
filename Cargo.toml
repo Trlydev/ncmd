@@ -1,11 +1,17 @@
 [package]
 name = "ncmd"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "A modern NirCmd replacement for Windows, written in Rust"
 license = "MIT"
 
+[workspace]
+members = [".", "crates/proto", "crates/linux"]
+# plain `cargo build` builds the Windows exe (see .cargo/config.toml)
+default-members = ["."]
+
 [dependencies]
+ncmd-proto = { path = "crates/proto" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "wrap_help"] }
 serde = { version = "1", features = ["derive"] }
@@ -22,6 +28,7 @@ features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_Devices_Display",
     "Win32_Devices_FunctionDiscovery",

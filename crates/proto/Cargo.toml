@@ -1,0 +1,16 @@
+[package]
+name = "ncmd-proto"
+version = "0.5.0"
+edition = "2024"
+description = "ncmd LAN remote protocol: discovery, authenticated + encrypted command channel"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chacha20poly1305 = "0.10"
+hmac = "0.12"
+sha2 = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+getrandom = "0.2"

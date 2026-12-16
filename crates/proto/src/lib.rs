@@ -1,0 +1,413 @@
+//! ncmd LAN remote protocol — shared by the Windows agent (server) and the Linux client.
+//!
+//! **Discovery** (UDP): the client sends `ncmd/1 discover` to the broadcast address of each
+//! interface on [`UDP_PORT`]; every Windows agent with remote enabled answers with an
+//! [`Announce`] (JSON).
+//!
+//! **Command channel** (TCP [`TCP_PORT`]):
+//! 1. server → client, plain JSON line: [`Hello`] (random server nonce, password salt, auth methods)
+//! 2. client → server, plain JSON line: [`ClientHello`] (random client nonce, chosen method)
+//! 3. both derive per-direction session keys from the shared secret and both nonces
+//!    (HMAC-SHA256); everything after is ChaCha20-Poly1305 frames: `len:u32le ciphertext`,
+//!    nonce = per-direction counter. A wrong secret can't produce or read a frame, so the
+//!    secret is never sent and never compared in the clear; fresh nonces stop replays.
+//! 4. client sends one [`Request`]; server streams `kind:u8 data` frames
+//!    ([`OUT`], [`ERR`], [`EXIT`], [`REFUSED`]).
+//!
+//! The shared secret is 32 bytes: either PBKDF2-HMAC-SHA256(password, salt) or a random key
+//! (`ncmd-…` text form, see [`key_to_text`]).
+
+use std::io::{BufRead, BufReader, Read, Write};
+
+use anyhow::{Context, Result, bail};
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+
+pub const PROTO: &str = "ncmd/1";
+pub const TCP_PORT: u16 = 47800;
+pub const UDP_PORT: u16 = 47801;
+pub const DISCOVER: &[u8] = b"ncmd/1 discover";
+pub const PBKDF2_ROUNDS: u32 = 200_000;
+const MAX_FRAME: usize = 16 * 1024 * 1024;
+
+/// Response frame kinds (first byte of each decrypted server frame).
+pub const OUT: u8 = 1;
+pub const ERR: u8 = 2;
+pub const EXIT: u8 = 3;
+pub const REFUSED: u8 = 4;
+
+pub type Secret = [u8; 32];
+
+// ------------------------------------------------------------------ messages
+
+/// Discovery answer.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Announce {
+    pub proto: String,
+    /// Random id of this Windows install (stable; survives renames and new IPs).
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub port: u16,
+    /// "password" and/or "key"
+    pub auth: Vec<String>,
+    /// PBKDF2 salt (hex) for password auth.
+    pub salt: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Hello {
+    pub proto: String,
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub auth: Vec<String>,
+    pub salt: String,
+    pub nonce: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ClientHello {
+    pub nonce: String,
+    /// "password" or "key"
+    pub auth: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct Request {
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub stdin: Option<String>,
+}
+
+// ------------------------------------------------------------------ secrets
+
+pub fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut b = [0u8; N];
+    getrandom::getrandom(&mut b).expect("OS random number generator unavailable");
+    b
+}
+
+pub fn password_secret(password: &str, salt_hex: &str) -> Result<Secret> {
+    let salt = from_hex(salt_hex).context("bad salt")?;
+    let mut out = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, PBKDF2_ROUNDS, &mut out);
+    Ok(out)
+}
+
+/// Shared-key text form: `ncmd-` + 64 hex digits.
+pub fn key_to_text(k: &Secret) -> String {
+    format!("ncmd-{}", to_hex(k))
+}
+
+pub fn key_from_text(s: &str) -> Result<Secret> {
+    let h = s.trim().strip_prefix("ncmd-").unwrap_or(s.trim());
+    let v = from_hex(h).ok().filter(|v| v.len() == 32).context("a shared key looks like ncmd- followed by 64 hex digits")?;
+    Ok(v.try_into().unwrap())
+}
+
+pub fn to_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub fn from_hex(s: &str) -> Result<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        bail!("odd hex length");
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).context("not hex")).collect()
+}
+
+fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("hmac accepts any key length");
+    for p in parts {
+        m.update(p);
+    }
+    m.finalize().into_bytes().into()
+}
+
+/// Session keys (client→server, server→client) from the shared secret and both nonces.
+fn session_keys(secret: &Secret, server_nonce: &[u8], client_nonce: &[u8], auth: &str) -> ([u8; 32], [u8; 32]) {
+    let prk = hmac(secret, &[PROTO.as_bytes(), b" session", server_nonce, client_nonce, auth.as_bytes()]);
+    (hmac(&prk, &[b"c2s"]), hmac(&prk, &[b"s2c"]))
+}
+
+// ------------------------------------------------------------------ encrypted frames
+
+pub struct Sender<W: Write> {
+    w: W,
+    cipher: ChaCha20Poly1305,
+    ctr: u64,
+}
+
+pub struct Receiver<R: Read> {
+    r: BufReader<R>,
+    cipher: ChaCha20Poly1305,
+    ctr: u64,
+}
+
+fn nonce(ctr: u64) -> Nonce {
+    let mut n = [0u8; 12];
+    n[4..].copy_from_slice(&ctr.to_le_bytes());
+    *Nonce::from_slice(&n)
+}
+
+impl<W: Write> Sender<W> {
+    pub fn send(&mut self, msg: &[u8]) -> Result<()> {
+        let ct = self.cipher.encrypt(&nonce(self.ctr), msg).map_err(|_| anyhow::anyhow!("encrypt failed"))?;
+        self.ctr += 1;
+        let mut buf = Vec::with_capacity(4 + ct.len());
+        buf.extend_from_slice(&(ct.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&ct);
+        self.w.write_all(&buf)?;
+        self.w.flush()?;
+        Ok(())
+    }
+
+    /// Server response frame: kind byte + data.
+    pub fn frame(&mut self, kind: u8, data: &[u8]) -> Result<()> {
+        let mut m = Vec::with_capacity(1 + data.len());
+        m.push(kind);
+        m.extend_from_slice(data);
+        self.send(&m)
+    }
+}
+
+impl<R: Read> Receiver<R> {
+    /// Next frame. Err on EOF, tampering, replay/reordering, or a wrong secret.
+    pub fn recv(&mut self) -> Result<Vec<u8>> {
+        let mut len = [0u8; 4];
+        self.r.read_exact(&mut len).context("connection closed")?;
+        let len = u32::from_le_bytes(len) as usize;
+        if len > MAX_FRAME {
+            bail!("frame too large");
+        }
+        let mut ct = vec![0u8; len];
+        self.r.read_exact(&mut ct).context("connection closed")?;
+        let pt = self
+            .cipher
+            .decrypt(&nonce(self.ctr), ct.as_slice())
+            .map_err(|_| anyhow::anyhow!("authentication failed (wrong password/key, or tampered data)"))?;
+        self.ctr += 1;
+        Ok(pt)
+    }
+}
+
+fn read_line<R: Read>(r: &mut BufReader<R>) -> Result<String> {
+    let mut s = String::new();
+    // cap the plaintext handshake line
+    let n = r.by_ref().take(64 * 1024).read_line(&mut s)?;
+    if n == 0 {
+        bail!("connection closed during handshake");
+    }
+    Ok(s)
+}
+
+fn write_line<W: Write>(w: &mut W, v: &impl Serialize) -> Result<()> {
+    let mut b = serde_json::to_vec(v)?;
+    b.push(b'\n');
+    w.write_all(&b)?;
+    w.flush()?;
+    Ok(())
+}
+
+/// What the server knows about itself and its secrets.
+pub struct ServerIdentity {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub salt: String,
+    pub password: Option<Secret>,
+    pub key: Option<Secret>,
+}
+
+impl ServerIdentity {
+    fn auth(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        if self.password.is_some() {
+            v.push("password".to_string());
+        }
+        if self.key.is_some() {
+            v.push("key".to_string());
+        }
+        v
+    }
+
+    pub fn announce(&self, port: u16) -> Announce {
+        Announce {
+            proto: PROTO.into(),
+            id: self.id.clone(),
+            name: self.name.clone(),
+            version: self.version.clone(),
+            port,
+            auth: self.auth(),
+            salt: self.salt.clone(),
+        }
+    }
+}
+
+/// Server side. Returns the channel and the client's first message (the [`Request`]); an Err
+/// after the hello exchange means the client has the wrong secret.
+pub fn server_handshake<R: Read, W: Write>(r: R, mut w: W, me: &ServerIdentity) -> Result<(Receiver<R>, Sender<W>, Request)> {
+    let sn: [u8; 32] = random_bytes();
+    write_line(
+        &mut w,
+        &Hello {
+            proto: PROTO.into(),
+            id: me.id.clone(),
+            name: me.name.clone(),
+            version: me.version.clone(),
+            auth: me.auth(),
+            salt: me.salt.clone(),
+            nonce: to_hex(&sn),
+        },
+    )?;
+    let mut r = BufReader::new(r);
+    let ch: ClientHello = serde_json::from_str(&read_line(&mut r)?).context("bad client hello")?;
+    let cn = from_hex(&ch.nonce)?;
+    if cn.len() != 32 {
+        bail!("bad client nonce");
+    }
+    let secret = match ch.auth.as_str() {
+        "password" => me.password.context("password login is not enabled on this PC")?,
+        "key" => me.key.context("shared-key login is not enabled on this PC")?,
+        a => bail!("unknown auth method '{a}'"),
+    };
+    let (c2s, s2c) = session_keys(&secret, &sn, &cn, &ch.auth);
+    let mut rx = Receiver { r, cipher: ChaCha20Poly1305::new(Key::from_slice(&c2s)), ctr: 0 };
+    let tx = Sender { w, cipher: ChaCha20Poly1305::new(Key::from_slice(&s2c)), ctr: 0 };
+    let req: Request = serde_json::from_slice(&rx.recv()?).context("bad request")?;
+    Ok((rx, tx, req))
+}
+
+/// Client side, step 1: read the server's hello (to learn its salt / auth methods).
+pub fn client_hello<R: Read>(r: R) -> Result<(BufReader<R>, Hello)> {
+    let mut r = BufReader::new(r);
+    let h: Hello = serde_json::from_str(&read_line(&mut r)?).context("not an ncmd agent")?;
+    if h.proto != PROTO {
+        bail!("this PC speaks {} — update ncmd on one side", h.proto);
+    }
+    Ok((r, h))
+}
+
+/// Client side, step 2: authenticate with `secret` and send the request.
+pub fn client_finish<R: Read, W: Write>(r: BufReader<R>, mut w: W, hello: &Hello, auth: &str, secret: &Secret, req: &Request) -> Result<(Receiver<R>, Sender<W>)> {
+    let cn: [u8; 32] = random_bytes();
+    write_line(&mut w, &ClientHello { nonce: to_hex(&cn), auth: auth.into() })?;
+    let sn = from_hex(&hello.nonce)?;
+    let (c2s, s2c) = session_keys(secret, &sn, &cn, auth);
+    let mut tx = Sender { w, cipher: ChaCha20Poly1305::new(Key::from_slice(&c2s)), ctr: 0 };
+    let rx = Receiver { r, cipher: ChaCha20Poly1305::new(Key::from_slice(&s2c)), ctr: 0 };
+    tx.send(&serde_json::to_vec(req)?)?;
+    Ok((rx, tx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+
+    fn ident(pw: Option<&str>, key: Option<Secret>) -> ServerIdentity {
+        let salt = to_hex(&random_bytes::<16>());
+        ServerIdentity {
+            id: "test".into(),
+            name: "pc".into(),
+            version: "0".into(),
+            password: pw.map(|p| password_secret(p, &salt).unwrap()),
+            salt,
+            key,
+        }
+    }
+
+    /// Run a server that answers one request with "echo:<args>" + exit 7, then the client.
+    fn roundtrip(me: ServerIdentity, auth: &str, secret_for: impl Fn(&Hello) -> Secret) -> Result<(String, i32)> {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = std::thread::spawn(move || -> Result<()> {
+            let (s, _) = l.accept()?;
+            let (_rx, mut tx, req) = server_handshake(s.try_clone()?, s, &me)?;
+            tx.frame(OUT, format!("echo:{}", req.args.join(" ")).as_bytes())?;
+            tx.frame(EXIT, &7i32.to_le_bytes())?;
+            Ok(())
+        });
+        let s = TcpStream::connect(addr)?;
+        let (r, hello) = client_hello(s.try_clone()?)?;
+        let secret = secret_for(&hello);
+        let (mut rx, _tx) = client_finish(r, s, &hello, auth, &secret, &Request { args: vec!["vol".into(), "mute".into()], stdin: None })?;
+        let mut out = String::new();
+        let code = loop {
+            let f = rx.recv()?;
+            match f[0] {
+                OUT => out.push_str(std::str::from_utf8(&f[1..])?),
+                EXIT => break i32::from_le_bytes(f[1..5].try_into()?),
+                _ => bail!("unexpected frame"),
+            }
+        };
+        let _ = srv.join();
+        Ok((out, code))
+    }
+
+    #[test]
+    fn password_roundtrip() {
+        let (out, code) = roundtrip(ident(Some("hunter2"), None), "password", |h| password_secret("hunter2", &h.salt).unwrap()).unwrap();
+        assert_eq!((out.as_str(), code), ("echo:vol mute", 7));
+    }
+
+    #[test]
+    fn key_roundtrip() {
+        let k: Secret = random_bytes();
+        let txt = key_to_text(&k);
+        let (out, _) = roundtrip(ident(None, Some(k)), "key", move |_| key_from_text(&txt).unwrap()).unwrap();
+        assert_eq!(out, "echo:vol mute");
+    }
+
+    #[test]
+    fn wrong_password_fails() {
+        let r = roundtrip(ident(Some("right"), None), "password", |h| password_secret("wrong", &h.salt).unwrap());
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn method_not_enabled_fails() {
+        let r = roundtrip(ident(Some("pw"), None), "key", |_| random_bytes());
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn tamper_and_replay_detected() {
+        let k: Secret = random_bytes();
+        let (c2s, _) = session_keys(&k, &[1; 32], &[2; 32], "key");
+        let mk = || ChaCha20Poly1305::new(Key::from_slice(&c2s));
+        let mut wire = Vec::new();
+        {
+            let mut tx = Sender { w: &mut wire, cipher: mk(), ctr: 0 };
+            tx.send(b"first").unwrap();
+            tx.send(b"second").unwrap();
+        }
+        // in order: fine
+        let mut rx = Receiver { r: BufReader::new(wire.as_slice()), cipher: mk(), ctr: 0 };
+        assert_eq!(rx.recv().unwrap(), b"first");
+        assert_eq!(rx.recv().unwrap(), b"second");
+        // replaying frame 1 as frame 2 fails (counter nonce)
+        let first_len = 4 + u32::from_le_bytes(wire[..4].try_into().unwrap()) as usize;
+        let mut replay = wire[..first_len].to_vec();
+        replay.extend_from_slice(&wire[..first_len]);
+        let mut rx = Receiver { r: BufReader::new(replay.as_slice()), cipher: mk(), ctr: 0 };
+        assert!(rx.recv().is_ok());
+        assert!(rx.recv().is_err());
+        // flipping a bit fails
+        let mut bad = wire.clone();
+        bad[10] ^= 1;
+        let mut rx = Receiver { r: BufReader::new(bad.as_slice()), cipher: mk(), ctr: 0 };
+        assert!(rx.recv().is_err());
+    }
+
+    #[test]
+    fn key_text() {
+        let k: Secret = random_bytes();
+        assert_eq!(key_from_text(&key_to_text(&k)).unwrap(), k);
+        assert!(key_from_text("ncmd-1234").is_err());
+    }
+}

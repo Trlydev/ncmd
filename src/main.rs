@@ -77,6 +77,9 @@ enum Cmd {
         #[arg(long)]
         agent_only: bool,
     },
+    /// Let the native Linux `ncmd` control this PC over the LAN, no SSH (password or shared key)
+    #[command(subcommand)]
+    Remote(RemoteCmd),
     /// The desktop agent that runs commands for SSH sessions: status / stop
     #[command(subcommand)]
     Agent(AgentCmd),
@@ -257,6 +260,35 @@ enum Cmd {
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum RemoteCmd {
+    /// Accept commands from the LAN (asks for a password if none is set yet)
+    On {
+        #[arg(long)]
+        password: Option<String>,
+        /// Name shown to `ncmd discover` (default: the computer name)
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Stop accepting commands from the LAN
+    Off,
+    /// Set or change the password (Linux machines log in again); --clear disables password login
+    Password {
+        password: Option<String>,
+        #[arg(long, conflicts_with = "password")]
+        clear: bool,
+    },
+    /// Generate a shared key (printed once) for `ncmd login <pc> --key …`; --clear disables it
+    Key {
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Name shown to `ncmd discover`
+    Name { name: String },
+    /// Is remote control on, listening, allowed through the firewall?
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -1008,6 +1040,29 @@ fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
         }
         Cmd::Uninstall { agent_only: true } => install::uninstall_agent()?,
         Cmd::Uninstall { agent_only: false } => install::uninstall()?,
+        Cmd::Remote(r) => match r {
+            RemoteCmd::On { password, name } => agent::remote::on(password, name)?,
+            RemoteCmd::Off => agent::remote::off()?,
+            RemoteCmd::Password { password, clear } => agent::remote::password(password, clear)?,
+            RemoteCmd::Key { clear } => agent::remote::key(clear)?,
+            RemoteCmd::Name { name } => agent::remote::set_name(&name)?,
+            RemoteCmd::Status => {
+                let st = agent::remote::status();
+                if json {
+                    print_json(&st)
+                } else {
+                    println!(
+                        "remote {} — '{}' port {}, login by {}, firewall {}, {}",
+                        if st.enabled { "on" } else { "off" },
+                        st.name,
+                        st.port,
+                        if st.auth.is_empty() { "nothing (set a password or key)".into() } else { st.auth.join(" or ") },
+                        if st.firewall { "allowed" } else { "not set up" },
+                        if st.listening { "listening" } else { "not listening (agent running?)" }
+                    )
+                }
+            }
+        },
         Cmd::Agent(a) => match a {
             AgentCmd::Run { logon } => agent::serve(logon)?,
             AgentCmd::Status => {
