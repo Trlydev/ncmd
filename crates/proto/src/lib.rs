@@ -7,10 +7,13 @@
 //! **Command channel** (TCP [`TCP_PORT`]):
 //! 1. server → client, plain JSON line: [`Hello`] (random server nonce, password salt, auth methods)
 //! 2. client → server, plain JSON line: [`ClientHello`] (random client nonce, chosen method)
-//! 3. both derive per-direction session keys from the shared secret and both nonces
-//!    (HMAC-SHA256); everything after is ChaCha20-Poly1305 frames: `len:u32le ciphertext`,
-//!    nonce = per-direction counter. A wrong secret can't produce or read a frame, so the
-//!    secret is never sent and never compared in the clear; fresh nonces stop replays.
+//! 3. each hello also carries a throwaway X25519 public key; both sides derive per-direction
+//!    session keys from the shared secret, the X25519 result and both nonces (HMAC-SHA256);
+//!    everything after is ChaCha20-Poly1305 frames: `len:u32le ciphertext`, nonce =
+//!    per-direction counter. A wrong secret can't produce or read a frame, so the secret is
+//!    never sent and never compared in the clear; fresh nonces stop replays. The ephemeral
+//!    key exchange gives forward secrecy (a password leaked later can't decrypt recordings)
+//!    and stops a passive listener from guessing the password offline.
 //! 4. client sends one [`Request`]; server streams `kind:u8 data` frames
 //!    ([`OUT`], [`ERR`], [`EXIT`], [`REFUSED`]).
 //!
@@ -26,7 +29,7 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
-pub const PROTO: &str = "ncmd/1";
+pub const PROTO: &str = "ncmd/2";
 pub const TCP_PORT: u16 = 47800;
 pub const UDP_PORT: u16 = 47801;
 pub const DISCOVER: &[u8] = b"ncmd/1 discover";
@@ -70,6 +73,8 @@ pub struct Hello {
     pub auth: Vec<String>,
     pub salt: String,
     pub nonce: String,
+    /// throwaway X25519 public key (hex)
+    pub dh: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -77,6 +82,8 @@ pub struct ClientHello {
     pub nonce: String,
     /// "password" or "key"
     pub auth: String,
+    /// throwaway X25519 public key (hex)
+    pub dh: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -153,9 +160,35 @@ fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     m.finalize().into_bytes().into()
 }
 
-/// Session keys (client→server, server→client) from the shared secret and both nonces.
-fn session_keys(secret: &Secret, server_nonce: &[u8], client_nonce: &[u8], auth: &str) -> ([u8; 32], [u8; 32]) {
-    let prk = hmac(secret, &[PROTO.as_bytes(), b" session", server_nonce, client_nonce, auth.as_bytes()]);
+/// A throwaway X25519 key pair for one connection.
+struct Ephemeral {
+    secret: x25519_dalek::StaticSecret,
+    public: [u8; 32],
+}
+
+impl Ephemeral {
+    fn new() -> Self {
+        let secret = x25519_dalek::StaticSecret::from(random_bytes::<32>());
+        let public = x25519_dalek::PublicKey::from(&secret).to_bytes();
+        Ephemeral { secret, public }
+    }
+
+    /// Shared X25519 value with the peer's public key (hex). Rejects low-order keys, which would
+    /// make the result predictable.
+    fn agree(&self, peer_hex: &str) -> Result<[u8; 32]> {
+        let peer: [u8; 32] = from_hex(peer_hex)?.try_into().map_err(|_| anyhow::anyhow!("bad key-exchange value"))?;
+        let shared = self.secret.diffie_hellman(&x25519_dalek::PublicKey::from(peer));
+        if !shared.was_contributory() {
+            bail!("rejected a weak key-exchange value");
+        }
+        Ok(shared.to_bytes())
+    }
+}
+
+/// Session keys (client→server, server→client) from the shared secret, the X25519 result and
+/// everything both sides said in the hellos.
+fn session_keys(secret: &Secret, dh: &[u8; 32], server_nonce: &[u8], client_nonce: &[u8], auth: &str, server_dh: &[u8], client_dh: &[u8]) -> ([u8; 32], [u8; 32]) {
+    let prk = hmac(secret, &[PROTO.as_bytes(), b" session", dh, server_nonce, client_nonce, auth.as_bytes(), server_dh, client_dh]);
     (hmac(&prk, &[b"c2s"]), hmac(&prk, &[b"s2c"]))
 }
 
@@ -282,6 +315,7 @@ impl ServerIdentity {
 /// after the hello exchange means the client has the wrong secret.
 pub fn server_handshake<R: Read, W: Write>(r: R, mut w: W, me: &ServerIdentity) -> Result<(Receiver<R>, Sender<W>, Request)> {
     let sn: [u8; 32] = random_bytes();
+    let eph = Ephemeral::new();
     write_line(
         &mut w,
         &Hello {
@@ -292,6 +326,7 @@ pub fn server_handshake<R: Read, W: Write>(r: R, mut w: W, me: &ServerIdentity) 
             auth: me.auth(),
             salt: me.salt.clone(),
             nonce: to_hex(&sn),
+            dh: to_hex(&eph.public),
         },
     )?;
     let mut r = BufReader::new(r);
@@ -305,7 +340,8 @@ pub fn server_handshake<R: Read, W: Write>(r: R, mut w: W, me: &ServerIdentity) 
         "key" => me.key.context("shared-key login is not enabled on this PC")?,
         a => bail!("unknown auth method '{a}'"),
     };
-    let (c2s, s2c) = session_keys(&secret, &sn, &cn, &ch.auth);
+    let dh = eph.agree(&ch.dh)?;
+    let (c2s, s2c) = session_keys(&secret, &dh, &sn, &cn, &ch.auth, &eph.public, &from_hex(&ch.dh)?);
     let mut rx = Receiver { r, cipher: ChaCha20Poly1305::new(Key::from_slice(&c2s)), ctr: 0 };
     let tx = Sender { w, cipher: ChaCha20Poly1305::new(Key::from_slice(&s2c)), ctr: 0 };
     let req: Request = serde_json::from_slice(&rx.recv()?).context("bad request")?;
@@ -315,19 +351,26 @@ pub fn server_handshake<R: Read, W: Write>(r: R, mut w: W, me: &ServerIdentity) 
 /// Client side, step 1: read the server's hello (to learn its salt / auth methods).
 pub fn client_hello<R: Read>(r: R) -> Result<(BufReader<R>, Hello)> {
     let mut r = BufReader::new(r);
-    let h: Hello = serde_json::from_str(&read_line(&mut r)?).context("not an ncmd agent")?;
-    if h.proto != PROTO {
-        bail!("this PC speaks {} — update ncmd on one side", h.proto);
+    let line = read_line(&mut r)?;
+    // tell an old/new mismatch apart from "not ncmd at all"
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
+        && let Some(p) = v["proto"].as_str()
+        && p != PROTO
+    {
+        bail!("that PC runs an ncmd with a different protocol ({p}, this one: {PROTO}) — update ncmd on both");
     }
+    let h: Hello = serde_json::from_str(&line).context("not an ncmd agent")?;
     Ok((r, h))
 }
 
 /// Client side, step 2: authenticate with `secret` and send the request.
 pub fn client_finish<R: Read, W: Write>(r: BufReader<R>, mut w: W, hello: &Hello, auth: &str, secret: &Secret, req: &Request) -> Result<(Receiver<R>, Sender<W>)> {
     let cn: [u8; 32] = random_bytes();
-    write_line(&mut w, &ClientHello { nonce: to_hex(&cn), auth: auth.into() })?;
+    let eph = Ephemeral::new();
+    write_line(&mut w, &ClientHello { nonce: to_hex(&cn), auth: auth.into(), dh: to_hex(&eph.public) })?;
     let sn = from_hex(&hello.nonce)?;
-    let (c2s, s2c) = session_keys(secret, &sn, &cn, auth);
+    let dh = eph.agree(&hello.dh)?;
+    let (c2s, s2c) = session_keys(secret, &dh, &sn, &cn, auth, &from_hex(&hello.dh)?, &eph.public);
     let mut tx = Sender { w, cipher: ChaCha20Poly1305::new(Key::from_slice(&c2s)), ctr: 0 };
     let rx = Receiver { r, cipher: ChaCha20Poly1305::new(Key::from_slice(&s2c)), ctr: 0 };
     tx.send(&serde_json::to_vec(req)?)?;
@@ -408,7 +451,7 @@ mod tests {
     #[test]
     fn tamper_and_replay_detected() {
         let k: Secret = random_bytes();
-        let (c2s, _) = session_keys(&k, &[1; 32], &[2; 32], "key");
+        let (c2s, _) = session_keys(&k, &[7; 32], &[1; 32], &[2; 32], "key", &[3; 32], &[4; 32]);
         let mk = || ChaCha20Poly1305::new(Key::from_slice(&c2s));
         let mut wire = Vec::new();
         {
@@ -432,6 +475,24 @@ mod tests {
         bad[10] ^= 1;
         let mut rx = Receiver { r: BufReader::new(bad.as_slice()), cipher: mk(), ctr: 0 };
         assert!(rx.recv().is_err());
+    }
+
+    #[test]
+    fn weak_dh_rejected() {
+        let e = Ephemeral::new();
+        assert!(e.agree(&to_hex(&[0u8; 32])).is_err(), "all-zero (low-order) key must be refused");
+        assert!(e.agree(&to_hex(&Ephemeral::new().public)).is_ok());
+    }
+
+    #[test]
+    fn same_password_different_session_keys() {
+        // forward secrecy sanity: two connections never share session keys
+        let k: Secret = random_bytes();
+        let (a, b) = (Ephemeral::new(), Ephemeral::new());
+        let (c, d) = (Ephemeral::new(), Ephemeral::new());
+        let k1 = session_keys(&k, &a.agree(&to_hex(&b.public)).unwrap(), &[1; 32], &[2; 32], "key", &a.public, &b.public);
+        let k2 = session_keys(&k, &c.agree(&to_hex(&d.public)).unwrap(), &[1; 32], &[2; 32], "key", &c.public, &d.public);
+        assert_ne!(k1.0, k2.0);
     }
 
     #[test]
