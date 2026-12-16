@@ -1,8 +1,11 @@
 //! The Linux implementation: what ncmd does on a Linux PC.
 pub mod audio;
+pub mod desktop;
+pub mod files;
 pub mod media;
 pub mod power;
 pub mod process;
+pub mod service;
 pub mod setup;
 pub mod sys;
 
@@ -167,6 +170,201 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
             }
             let code = process::exec(&e.program, &e.args, e.cwd.as_deref(), e.elevate, e.wait)?;
             return Ok(code.unwrap_or(0));
+        }
+        Cmd::Clip(c) => match c {
+            ClipCmd::Get => print!("{}", desktop::clip_get()?),
+            ClipCmd::Set { text } => desktop::clip_set(&if text == "-" { read_input("-")? } else { text })?,
+            ClipCmd::FromFile { path } => desktop::clip_set(&read_input(&path)?)?,
+            ClipCmd::ToFile { path } => std::fs::write(&path, desktop::clip_get()?)?,
+            ClipCmd::Clear => desktop::clip_clear()?,
+        },
+        Cmd::Notify { title, text, icon, timeout } => desktop::notify(&title, &text, icon, timeout)?,
+        Cmd::Msgbox(m) => {
+            let (name, code) = desktop::msgbox(&m.text, &m.title, m.icon, m.buttons)?;
+            println!("{name}");
+            return Ok(code);
+        }
+        Cmd::Confirm { text, title, cmd } => {
+            let (name, _) = desktop::msgbox(&text, &title, crate::cli::types::Icon::Question, crate::cli::types::Buttons::YesNo)?;
+            if name != "yes" {
+                return Ok(7);
+            }
+            return run_args(&cmd, json);
+        }
+        Cmd::Speak { text, rate, volume, .. } => desktop::speak(&text, rate, volume)?,
+        Cmd::Beep { freq, ms, sys } => match sys {
+            Some(s) => desktop::sys_sound(s)?,
+            None => desktop::beep(freq, ms)?,
+        },
+        Cmd::Play { file, volume, for_ms, repeat, background } => {
+            if background {
+                use std::os::unix::process::CommandExt;
+                let mut a = vec!["play".to_string(), std::path::absolute(&file)?.display().to_string()];
+                if let Some(v) = volume {
+                    a.extend(["--volume".into(), v.to_string()]);
+                }
+                if let Some(ms) = for_ms {
+                    a.extend(["--for".into(), ms.to_string()]);
+                }
+                if repeat {
+                    a.push("--loop".into());
+                }
+                let mut c = std::process::Command::new(std::env::current_exe()?);
+                c.args(&a).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+                unsafe {
+                    c.pre_exec(|| {
+                        libc::setsid();
+                        Ok(())
+                    });
+                }
+                c.spawn()?;
+            } else {
+                desktop::play(&desktop::Play { file: &file, volume, for_ms, repeat })?;
+            }
+        }
+        Cmd::Screenshot(sh) => {
+            if sh.file.is_none() && !sh.clipboard {
+                bail!("give an output file and/or --clipboard");
+            }
+            if sh.window.is_some() || sh.monitor.is_some() {
+                bail!("--window / --monitor screenshots aren't ported to Linux yet; use --region");
+            }
+            crate::util::sleep_ms(sh.delay);
+            let png = desktop::capture_png(sh.region.as_ref().map(|r| (r[0], r[1], r[2], r[3])))?;
+            if let Some(f) = &sh.file {
+                let fp = std::path::absolute(f)?;
+                if fp.extension().is_some_and(|e| !e.eq_ignore_ascii_case("png")) {
+                    let tmp = fp.with_extension("ncmd-shot.png");
+                    std::fs::write(&tmp, &png)?;
+                    let r = files::convert_image(&tmp, &fp, None, None, None);
+                    let _ = std::fs::remove_file(&tmp);
+                    r?;
+                } else {
+                    std::fs::write(&fp, &png)?;
+                }
+            }
+            if sh.clipboard {
+                desktop::clip_image(&png)?;
+            }
+        }
+        Cmd::GetPixel { x, y } => {
+            let (Some(px), Some(py)) = (x, y) else { bail!("give x and y (reading the mouse position isn't ported to Linux yet)") };
+            let (r, g, b) = desktop::get_pixel(px, py)?;
+            if json {
+                println!("{{\"x\":{px},\"y\":{py},\"r\":{r},\"g\":{g},\"b\":{b},\"hex\":\"#{r:02X}{g:02X}{b:02X}\"}}")
+            } else {
+                println!("#{r:02X}{g:02X}{b:02X}  rgb({r}, {g}, {b})")
+            }
+        }
+        Cmd::EmptyBin { .. } => files::empty_trash()?,
+        Cmd::Recycle { paths } => eprintln!("moved {} item(s) to the trash", files::recycle(&paths)?),
+        Cmd::Shortcut(a) => {
+            if a.hotkey.is_some() {
+                bail!("shortcut hotkeys are a Windows feature — on Linux use `ncmd hotkey add <keys> <command>`");
+            }
+            let (target, sargs) = match &a.ncmd {
+                Some(c) => (std::env::current_exe()?.display().to_string(), Some(c.clone())),
+                None => (a.target.clone().unwrap_or_default(), a.args.clone()),
+            };
+            let location = match (&a.ncmd, &a.target) {
+                (Some(_), Some(t)) => t.clone(),
+                _ => a.location.clone(),
+            };
+            let name = a.name.clone().or_else(|| a.ncmd.as_ref().map(|c| format!("ncmd {c}")));
+            let p = files::shortcut(&files::Shortcut {
+                target: &target,
+                args: sargs.as_deref(),
+                where_: &location,
+                name: name.as_deref(),
+                icon: a.icon.as_deref(),
+                workdir: a.workdir.as_deref(),
+                description: a.description.as_deref(),
+            })?;
+            println!("{}", p.display());
+        }
+        Cmd::Ini(i) => match i {
+            IniCmd::Get { file, section, key } => match files::ini_get(&file, &section, &key)? {
+                Some(v) => println!("{v}"),
+                None => return Ok(1),
+            },
+            IniCmd::Set { file, section, key, value } => files::ini_write(&file, &section, Some(&key), Some(&value))?,
+            IniCmd::Del { file, section, key } => files::ini_write(&file, &section, key.as_deref(), None)?,
+        },
+        Cmd::File(FileCmd::Time { path, modified, created, accessed, all, from }) => {
+            let p = std::path::absolute(&path)?;
+            if created.is_some() {
+                bail!("Linux can't set a file's creation time (the kernel doesn't allow it); --modified and --accessed work");
+            }
+            if let Some(src) = from {
+                let m = std::fs::metadata(std::path::absolute(&src)?)?;
+                let secs = |t: std::io::Result<std::time::SystemTime>| t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
+                files::set(&p, secs(m.modified()), secs(m.accessed()))?;
+            } else if all.is_some() || modified.is_some() || accessed.is_some() {
+                let t = |o: &Option<String>| o.as_deref().or(all.as_deref()).map(files::parse_time).transpose();
+                files::set(&p, t(&modified)?, t(&accessed)?)?;
+            }
+            let t = files::get(&p)?;
+            if json { print_json(&t) } else { println!("modified {}\ncreated  {}\naccessed {}", t.modified, t.created, t.accessed) }
+        }
+        Cmd::Image(ImageCmd::Convert { files: fs, to, width, height, quality }) => {
+            let pairs: Vec<(std::path::PathBuf, std::path::PathBuf)> = match (&to, fs.as_slice()) {
+                (Some(ext), many) => many.iter().map(|f| {
+                    let s = std::path::absolute(f).unwrap_or_else(|_| f.into());
+                    let d = s.with_extension(ext.trim_start_matches('.'));
+                    (s, d)
+                }).collect(),
+                (None, [a, b]) => vec![(std::path::absolute(a)?, std::path::absolute(b)?)],
+                (None, _) => bail!("give an input and an output file, or several inputs and --to <type>"),
+            };
+            for (src, dst) in pairs {
+                let (w, h) = files::convert_image(&src, &dst, width, height, quality)?;
+                println!("{} ({w}x{h})", dst.display());
+            }
+        }
+        Cmd::Cdrom { action, drive } => {
+            let open = matches!(action, OpenClose::Open);
+            let d = files::door(drive.as_deref(), open)?;
+            eprintln!("{d}: {}", if open { "opened" } else { "closed" });
+        }
+        Cmd::Service(sc) => match sc {
+            ServiceCmd::List { filter, running } => {
+                let f = filter.map(|f| f.to_lowercase());
+                let l: Vec<_> = service::list()?
+                    .into_iter()
+                    .filter(|x| !running || x.state == "running")
+                    .filter(|x| f.as_ref().is_none_or(|f| x.name.to_lowercase().contains(f.as_str()) || x.display_name.to_lowercase().contains(f.as_str())))
+                    .collect();
+                if json {
+                    print_json(&l)
+                } else {
+                    for x in l {
+                        println!("{:<9} {:<32} {}", x.state, x.name, x.display_name)
+                    }
+                }
+            }
+            ServiceCmd::Status { name } => {
+                let st = service::status(&name)?;
+                if json {
+                    print_json(&st)
+                } else {
+                    println!("{} ({}): {}, startup {}{}", st.display_name, st.name, st.state, st.startup, if st.pid > 0 { format!(", pid {}", st.pid) } else { String::new() })
+                }
+            }
+            ServiceCmd::Start { name, .. } => eprintln!("{}", service::control(&name, service::Action::Start)?),
+            ServiceCmd::Stop { name, .. } => eprintln!("{}", service::control(&name, service::Action::Stop)?),
+            ServiceCmd::Restart { name, .. } => eprintln!("{}", service::control(&name, service::Action::Restart)?),
+            ServiceCmd::Pause { name, .. } => eprintln!("{}", service::control(&name, service::Action::Pause)?),
+            ServiceCmd::Continue { name, .. } => eprintln!("{}", service::control(&name, service::Action::Continue)?),
+            ServiceCmd::Startup { name, kind } => eprintln!("{}", service::set_startup(&name, kind)?),
+        },
+        Cmd::Shell { set_default: Some(_), .. } => bail!("on Linux `ncmd shell` uses $SHELL; pick another with --using bash|zsh|fish|<path>"),
+        Cmd::Shell { command, using, .. } => {
+            if command.is_empty() {
+                println!("shell: {}  (ncmd shell \"<command>\", or `-` to read a script from stdin)", std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()));
+                return Ok(0);
+            }
+            let script = if command.len() == 1 && command[0] == "-" { read_input("-")? } else { command.join(" ") };
+            return service::shell(&script, using.as_deref());
         }
         Cmd::Lock => power::lock()?,
         Cmd::Sleep { force } => power::sleep(force)?,

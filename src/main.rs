@@ -60,6 +60,11 @@ fn main() -> ExitCode {
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         );
     }
+    // `ncmd … | head`: exit quietly when the reader stops reading, like other Unix tools
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if raw.is_empty() {
         help::overview();
