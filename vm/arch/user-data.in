@@ -1,0 +1,42 @@
+#cloud-config
+# Arch Linux test VM for ncmd's Linux port (vm/arch.sh create). @SSH_KEY@ is filled in by arch.sh.
+hostname: ncmd-arch
+users:
+  - name: ncmd
+    groups: [wheel, input, video, audio]
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    shell: /bin/bash
+    lock_passwd: false
+    plain_text_passwd: ncmd-test-vm
+    ssh_authorized_keys:
+      - @SSH_KEY@
+write_files:
+  # auto-login on tty1; the session script starts the compositor named in ~/.config/ncmd-session
+  - path: /etc/systemd/system/getty@tty1.service.d/autologin.conf
+    content: |
+      [Service]
+      ExecStart=
+      ExecStart=-/sbin/agetty -o '-p -f -- \\u' --noclear --autologin ncmd %I $TERM
+  - path: /usr/local/bin/ncmd-test-session
+    permissions: "0755"
+    content: |
+      #!/bin/bash
+      # start the compositor chosen in ~/.config/ncmd-session (hyprland | niri | sway)
+      s=$(cat ~/.config/ncmd-session 2>/dev/null || echo hyprland)
+      export XDG_SESSION_TYPE=wayland WLR_RENDERER_ALLOW_SOFTWARE=1 WLR_NO_HARDWARE_CURSORS=1
+      case $s in
+        niri)  exec niri --session ;;
+        sway)  exec sway ;;
+        *)     exec Hyprland ;;
+      esac
+  - path: /etc/profile.d/ncmd-session.sh
+    content: |
+      if [ -z "$WAYLAND_DISPLAY" ] && [ "$(tty)" = /dev/tty1 ]; then exec /usr/local/bin/ncmd-test-session; fi
+runcmd:
+  - [bash, -c, "pacman-key --init && pacman-key --populate archlinux"]
+  - [bash, -c, "pacman -Syu --noconfirm --needed hyprland niri sway foot xorg-xwayland mesa pipewire pipewire-pulse wireplumber wl-clipboard grim playerctl libnotify mako python ttf-dejavu polkit > /var/log/ncmd-packages.log 2>&1"]
+  # nice-to-have test apps, one by one so a missing package can't break the rest
+  - [bash, -c, "for p in xdg-desktop-portal xdg-desktop-portal-hyprland zenity mpv mpv-mpris i2c-tools; do pacman -S --noconfirm --needed $p >> /var/log/ncmd-packages.log 2>&1 || echo \"skipped $p\" >> /var/log/ncmd-packages.log; done"]
+  - [bash, -c, "mkdir -p /home/ncmd/.config && echo hyprland > /home/ncmd/.config/ncmd-session && chown -R ncmd:ncmd /home/ncmd/.config"]
+  - [bash, -c, "echo 'KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\", OPTIONS+=\"static_node=uinput\"' > /etc/udev/rules.d/60-ncmd-uinput.rules && echo uinput > /etc/modules-load.d/uinput.conf"]
+  - [bash, -c, "touch /var/lib/ncmd-setup-done && systemctl daemon-reload && reboot"]
