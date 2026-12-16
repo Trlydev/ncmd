@@ -227,7 +227,7 @@ pub fn refresh(r: Refresh) {
 
 // ------------------------------------------------------------------ audio files
 
-fn mci(cmd: &str) -> Result<String> {
+pub fn mci(cmd: &str) -> Result<String> {
     use windows::Win32::Media::Multimedia::{mciGetErrorStringW, mciSendStringW};
     let mut buf = [0u16; 256];
     let r = unsafe { mciSendStringW(&h(cmd), Some(&mut buf), None) };

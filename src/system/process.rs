@@ -170,6 +170,58 @@ pub struct ExecOpts<'a> {
     pub wait: bool,
 }
 
+/// Run as another user (replaces NirCmd runas): CreateProcessWithLogonW. `user` = "name",
+/// "PC\\name" or "name@domain". Returns the exit code if `wait`.
+pub fn exec_as(user: &str, password: &str, program: &str, args: &[String], cwd: Option<&str>, wait: bool) -> Result<Option<u32>> {
+    let (domain, name) = match (user.split_once('\\'), user.split_once('@')) {
+        (Some((d, n)), _) => (d.to_string(), n.to_string()),
+        (None, Some((n, d))) => (d.to_string(), n.to_string()),
+        _ => (".".to_string(), user.to_string()),
+    };
+    let mut cmdline: Vec<u16> = std::iter::once(quote_arg(program))
+        .chain(args.iter().map(|a| quote_arg(a)))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let si = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+    let mut pi = PROCESS_INFORMATION::default();
+    let dir = cwd.map(h);
+    unsafe {
+        CreateProcessWithLogonW(
+            &h(&name),
+            &h(&domain),
+            &h(password),
+            LOGON_WITH_PROFILE,
+            PCWSTR::null(),
+            Some(windows::core::PWSTR(cmdline.as_mut_ptr())),
+            CREATE_UNICODE_ENVIRONMENT,
+            None,
+            dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+            &si,
+            &mut pi,
+        )
+        .map_err(|e| {
+            let m = e.message();
+            if e.code() == windows::Win32::Foundation::ERROR_LOGON_FAILURE.to_hresult() {
+                anyhow::anyhow!("wrong user name or password for '{user}'")
+            } else {
+                anyhow::anyhow!("can't start '{program}' as '{user}': {m}")
+            }
+        })?;
+        let _ = CloseHandle(pi.hThread);
+        let mut code = None;
+        if wait && WaitForSingleObject(pi.hProcess, INFINITE) == WAIT_OBJECT_0 {
+            let mut c = 0u32;
+            GetExitCodeProcess(pi.hProcess, &mut c)?;
+            code = Some(c);
+        }
+        let _ = CloseHandle(pi.hProcess);
+        Ok(code)
+    }
+}
+
 /// ShellExecuteEx: works with exes, documents, URLs, and "runas" elevation. Returns exit code if waited.
 pub fn exec(o: &ExecOpts) -> Result<Option<u32>> {
     let file = h(o.program);

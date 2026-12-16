@@ -37,7 +37,9 @@ ip() {
 
 target() {
     [[ -n $VMUSER ]] || die "set NCMD_VM_USER (Windows username) in vm/.env"
-    local a; a=$(ip) || die "VM has no IP yet (running? network up?)"
+    local a i
+    for i in 1 2 3 4 5 6 7 8 9 10; do a=$(ip) && break; sleep 1; done   # DHCP renewals blank it briefly
+    [[ -n $a ]] || die "VM has no IP yet (running? network up?)"
     echo "$VMUSER@$a"
 }
 
@@ -127,6 +129,7 @@ for c in sys.argv[1]:
 PY
     ;;
 test)
+    (cd "$ROOT" && cargo build --release --quiet -p ncmd-linux --target x86_64-unknown-linux-gnu)
     "$0" deploy >/dev/null
     vssh "attrib -r C:\\ncmd\\smoke.ps1 2>nul" || true
     # Windows PowerShell 5.1 reads BOM-less scripts as ANSI: prepend a UTF-8 BOM
@@ -160,6 +163,27 @@ test)
         vssh 'ncmd agent start' >/dev/null 2>&1
         r "agent start over SSH" "$(vssh 'ncmd agent status' | cut -c1-13)" "agent running"
         r "media list via agent" "$(vssh 'ncmd media list' | head -1 | cut -c1-7)" "nothing"
+        # exec --as (runas): a throwaway local user
+        vssh 'net user ncmdrun Run-As-Test-9 /add >nul 2>&1 & del C:\ncmd\run\who.txt 2>nul' || true
+        vssh 'ncmd exec --as ncmdrun --password Run-As-Test-9 --wait --show hidden cmd /c "whoami > C:\ncmd\run\who.txt"' >/dev/null 2>&1
+        r "exec --as other user" "$(vssh 'type C:\ncmd\run\who.txt' | tr -d '\r' | sed 's/.*\\//')" "ncmdrun"
+        r "exec --as wrong password" "$(vssh 'ncmd exec --as ncmdrun --password nope cmd 2>&1' | grep -c 'wrong user name or password')" "1"
+        vssh 'net user ncmdrun /delete >nul 2>&1' || true
+        # remote control from THIS Linux machine (native client, no SSH)
+        LX=$ROOT/target/x86_64-unknown-linux-gnu/release/ncmd
+        if [[ -x $LX ]]; then
+            export XDG_CONFIG_HOME=$ROOT/target/vm/linux-cfg; rm -rf "$XDG_CONFIG_HOME"
+            vssh 'ncmd remote on --password vm-test-pass --name vmpc' >/dev/null 2>&1 || echo "FAIL  ssh: remote on"
+            r "linux: discover" "$("$LX" discover | grep -c '^vmpc ')" "1"
+            r "linux: login" "$("$LX" login vmpc --password vm-test-pass | cut -c1-17)" "logged in to 'vmp"
+            r "linux: run" "$("$LX" win list | grep -c 'Program Manager')" "1"
+            rc=0; "$LX" win exists nosuch-xyz >/dev/null 2>&1 || rc=$?; r "linux: exit code" "$rc" "1"
+            r "linux: stdin + unicode" "$(echo 'piped ✓' | "$LX" clip set - && "$LX" clip get)" "piped ✓"
+            r "linux: shell" "$("$LX" shell --using cmd 'echo from-linux' 2>/dev/null)" "from-linux"
+            r "linux: wrong password" "$("$LX" login vmpc --password nope 2>&1 | grep -c 'wrong password')" "1"
+            vssh 'ncmd remote off' >/dev/null 2>&1 || echo "FAIL  ssh: remote off"
+            rc=0; "$LX" mouse pos >/dev/null 2>&1 || rc=$?; r "linux: remote off refuses" "$rc" "1"
+        fi
         r "service ambiguous name is explained" "$(vssh 'ncmd service status win 2>&1' | grep -c 'be more specific')" "1"
     }
     exit ${fails:-0}

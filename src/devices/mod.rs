@@ -2,4 +2,5 @@
 pub mod audio;
 pub mod display;
 pub mod input;
+pub mod cdrom;
 pub mod media;

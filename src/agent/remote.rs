@@ -1,6 +1,8 @@
 //! LAN remote control (no SSH): `ncmd remote on --password …` makes the desktop agent accept
 //! commands from the native Linux `ncmd` (and answer its discovery broadcasts).
-//! Protocol and crypto: crates/proto. Settings: %APPDATA%\ncmd\remote.json, secrets DPAPI-encrypted.
+//! Protocol and crypto: crates/proto. Settings: %APPDATA%\ncmd\remote.json (readable by this user
+//! and admins only); secrets are DPAPI-encrypted bound to this machine. (Per-user DPAPI can't be
+//! used: an SSH login with a key never unlocks it, so `ncmd remote …` over SSH would fail.)
 
 use std::collections::HashMap;
 use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
@@ -54,10 +56,13 @@ fn dpapi(data: &[u8], protect: bool) -> Result<Vec<u8>> {
     unsafe {
         let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
         let mut out = CRYPT_INTEGER_BLOB::default();
+        // extra entropy: the file only decrypts on this machine AND with this tag
+        let tag = b"ncmd remote secret v1";
+        let ent = CRYPT_INTEGER_BLOB { cbData: tag.len() as u32, pbData: tag.as_ptr() as *mut u8 };
         if protect {
-            CryptProtectData(&input, PCWSTR::null(), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)?;
+            CryptProtectData(&input, PCWSTR::null(), Some(&ent), None, None, CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE, &mut out)?;
         } else {
-            CryptUnprotectData(&input, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)?;
+            CryptUnprotectData(&input, None, Some(&ent), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)?;
         }
         let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
         let _ = LocalFree(Some(HLOCAL(out.pbData as *mut _)));

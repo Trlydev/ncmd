@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -538,5 +538,123 @@ mod tests {
         // unknown prefix: whole string is a title substring (e.g. "C:\path")
         assert!(matches!(parse_sel("Re: hello").unwrap(), Sel::Title(t) if t == "re: hello"));
         assert!(parse_sel("pid:abc").is_err());
+    }
+}
+
+// ------------------------------------------------------------------ dialogs & messages
+
+fn children(w: HWND) -> Vec<HWND> {
+    unsafe extern "system" fn cb(c: HWND, l: LPARAM) -> BOOL {
+        unsafe { (*(l.0 as *mut Vec<HWND>)).push(c) };
+        BOOL(1)
+    }
+    let mut v: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumChildWindows(Some(w), Some(cb), LPARAM(&mut v as *mut _ as isize));
+    }
+    v
+}
+
+/// "&Yes" -> "yes"
+fn plain(s: &str) -> String {
+    s.replace('&', "").trim().to_lowercase()
+}
+
+/// Press a button in a classic dialog by its text (replaces NirCmd dlg / dlgany). Uses WM_COMMAND
+/// to the dialog, like a real click, so the dialog doesn't need to be in front.
+pub fn click_button(w: HWND, text: &str) -> Result<String> {
+    let want = plain(text);
+    let buttons: Vec<(HWND, String)> = children(w)
+        .into_iter()
+        .filter(|&c| class(c).eq_ignore_ascii_case("Button") && unsafe { IsWindowVisible(c).as_bool() })
+        .map(|c| (c, title(c)))
+        .collect();
+    let pick = buttons
+        .iter()
+        .find(|(_, t)| plain(t) == want)
+        .or_else(|| buttons.iter().find(|(_, t)| plain(t).starts_with(&want)));
+    let Some((b, t)) = pick else {
+        let names: Vec<String> = buttons.iter().map(|(_, t)| plain(t)).filter(|t| !t.is_empty()).collect();
+        if names.is_empty() {
+            bail!("'{}' has no classic buttons (modern / custom-drawn dialogs can't be clicked this way; try `ncmd key`)", title(w));
+        }
+        bail!("no button '{text}' in '{}' (buttons: {})", title(w), names.join(", "));
+    };
+    unsafe {
+        let id = GetDlgCtrlID(*b);
+        debug!("win: click button '{t}' id={id} in 0x{:x}", w.0 as usize);
+        // BN_CLICKED = 0 in the high word
+        PostMessageW(Some(w), WM_COMMAND, WPARAM(id as u16 as usize), LPARAM(b.0 as isize))?;
+    }
+    Ok(t.replace('&', ""))
+}
+
+pub fn toggle_hide(w: HWND) -> Result<bool> {
+    let visible = unsafe { IsWindowVisible(w).as_bool() };
+    show(w, if visible { SW_HIDE } else { SW_SHOW })?;
+    Ok(!visible)
+}
+
+/// Resize so the *client area* (inside borders / title bar / menu) is exactly cw x ch.
+pub fn set_client_size(w: HWND, cw: i32, ch: i32) -> Result<()> {
+    unsafe {
+        if IsZoomed(w).as_bool() || IsIconic(w).as_bool() {
+            let _ = ShowWindow(w, SW_RESTORE);
+        }
+        let (mut wr, mut cr) = (RECT::default(), RECT::default());
+        GetWindowRect(w, &mut wr)?;
+        GetClientRect(w, &mut cr)?;
+        let nw = (wr.right - wr.left) - (cr.right - cr.left) + cw;
+        let nh = (wr.bottom - wr.top) - (cr.bottom - cr.top) + ch;
+        SetWindowPos(w, None, 0, 0, nw, nh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)?;
+    }
+    Ok(())
+}
+
+/// Message by number (0x10) or a few well-known names.
+pub fn parse_msg(s: &str) -> Result<u32> {
+    let n = match s.to_lowercase().trim_start_matches("wm_") {
+        "close" => WM_CLOSE,
+        "quit" => WM_QUIT,
+        "destroy" => WM_DESTROY,
+        "settext" => WM_SETTEXT,
+        "syscommand" => WM_SYSCOMMAND,
+        "command" => WM_COMMAND,
+        "keydown" => WM_KEYDOWN,
+        "keyup" => WM_KEYUP,
+        "char" => WM_CHAR,
+        "lbuttondown" => WM_LBUTTONDOWN,
+        "lbuttonup" => WM_LBUTTONUP,
+        "user" => WM_USER,
+        "app" => WM_APP,
+        other => return parse_num(other).map(|v| v as u32).with_context(|| format!("unknown message '{s}' (use a number like 0x10)")),
+    };
+    Ok(n)
+}
+
+pub fn parse_num(s: &str) -> Result<isize> {
+    let t = s.trim();
+    let (neg, t) = t.strip_prefix('-').map_or((false, t), |r| (true, r));
+    let v = match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        Some(h) => isize::from_str_radix(h, 16)?,
+        None => t.parse()?,
+    };
+    Ok(if neg { -v } else { v })
+}
+
+/// SendMessage (returns the result) or PostMessage (returns 0).
+pub fn send_msg(w: HWND, msg: u32, wp: usize, lp: isize, post: bool) -> Result<isize> {
+    unsafe {
+        if post {
+            PostMessageW(Some(w), msg, WPARAM(wp), LPARAM(lp))?;
+            Ok(0)
+        } else {
+            let mut r = 0usize;
+            let ok = SendMessageTimeoutW(w, msg, WPARAM(wp), LPARAM(lp), SMTO_ABORTIFHUNG, 5000, Some(&mut r));
+            if ok.0 == 0 {
+                bail!("the window didn't answer within 5 s (hung?)");
+            }
+            Ok(r as isize)
+        }
     }
 }

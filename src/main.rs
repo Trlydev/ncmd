@@ -12,9 +12,9 @@ mod system;
 use agent::install;
 use cli::help;
 use common::{com, log, util};
-use desktop::{hotkey, misc, shell, window};
-use devices::{audio, display, input, media};
-use system::{power, process, reg, service};
+use desktop::{hotkey, image, misc, shell, window};
+use devices::{audio, cdrom, display, input, media};
+use system::{files, power, process, reg, service, winshell};
 
 use std::io::Read;
 use std::process::ExitCode;
@@ -126,8 +126,47 @@ enum Cmd {
     },
     /// Abort a pending delayed shutdown/reboot
     AbortShutdown,
-    /// Start the screensaver
-    Screensaver,
+    /// Start the screensaver; or change its settings: --timeout 600, --off, --on
+    /// (replaces screensaver, screensavertimeout)
+    Screensaver {
+        /// Minutes of idle time before it starts, in seconds
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u32>,
+        /// Disable the screensaver
+        #[arg(long, conflicts_with = "on")]
+        off: bool,
+        /// Enable the screensaver
+        #[arg(long)]
+        on: bool,
+        /// Show the current settings
+        #[arg(long)]
+        status: bool,
+    },
+    /// Open or close the CD/DVD tray (replaces cdrom)
+    Cdrom {
+        #[arg(value_enum)]
+        action: OpenClose,
+        /// Drive letter (default: the first optical drive)
+        drive: Option<String>,
+    },
+    /// File timestamps: show, set, or copy from another file (replaces setfiletime, clonefiletime)
+    #[command(subcommand)]
+    File(FileCmd),
+    /// Convert / resize images (replaces convertimage, convertimages)
+    #[command(subcommand)]
+    Image(ImageCmd),
+    /// Run a command line in a shell and show its output (PowerShell 7 → 5.1 → cmd); works from Linux
+    Shell {
+        /// The command line; `-` reads a script from stdin
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+        /// Use this shell for this run: pwsh, powershell, cmd, or a path
+        #[arg(long)]
+        using: Option<String>,
+        /// Make this the default shell: pwsh, powershell, cmd, or a path
+        #[arg(long, value_name = "SHELL")]
+        set_default: Option<String>,
+    },
     /// Keep the PC (and optionally the display) awake. 0 = until killed
     KeepAwake {
         #[arg(default_value_t = 0)]
@@ -447,6 +486,55 @@ struct ShortcutArgs {
     description: Option<String>,
 }
 
+#[derive(Copy, Clone, clap::ValueEnum)]
+enum OpenClose {
+    #[value(alias = "eject")]
+    Open,
+    Close,
+}
+
+#[derive(Subcommand)]
+enum FileCmd {
+    /// Show or set created / modified / accessed: `ncmd file time a.txt --modified "2026-12-16 15:30"`
+    Time {
+        path: String,
+        /// now, 2026-12-16, "2026-12-16 15:30" (local time)
+        #[arg(long)]
+        modified: Option<String>,
+        #[arg(long)]
+        created: Option<String>,
+        #[arg(long)]
+        accessed: Option<String>,
+        /// Set all three
+        #[arg(long, conflicts_with_all = ["modified", "created", "accessed", "from"])]
+        all: Option<String>,
+        /// Copy all three from this file (clonefiletime)
+        #[arg(long)]
+        from: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ImageCmd {
+    /// `ncmd image convert in.png out.jpg`, or many: `ncmd image convert *.png --to jpg`
+    Convert {
+        /// Input file(s); with --to, every input gets the new extension
+        #[arg(required = true)]
+        files: Vec<String>,
+        /// Output type for many files: jpg, png, bmp, tif, gif
+        #[arg(long)]
+        to: Option<String>,
+        /// Resize to this width (keeps aspect ratio unless --height is given too)
+        #[arg(long)]
+        width: Option<u32>,
+        #[arg(long)]
+        height: Option<u32>,
+        /// JPEG quality 1-100
+        #[arg(long)]
+        quality: Option<u32>,
+    },
+}
+
 #[derive(Subcommand)]
 enum HotkeyCmd {
     /// Add or replace: `ncmd hotkey add ctrl+alt+m vol mute`
@@ -665,6 +753,43 @@ enum WinCmd {
         t: Target,
         title: String,
     },
+    /// Press a button in a dialog by its text: `ncmd win click-button "Save changes" "Don't save"`
+    /// (replaces dlg / dlgany)
+    ClickButton {
+        #[command(flatten)]
+        t: Target,
+        /// Button text (case-insensitive, & ignored; a prefix works)
+        button: String,
+    },
+    /// Hide if visible, show if hidden
+    ToggleHide(Target),
+    /// Resize so the inside (client area) is exactly W x H
+    ClientSize {
+        #[command(flatten)]
+        t: Target,
+        width: i32,
+        height: i32,
+    },
+    /// SendMessage (prints the result): `ncmd win send-msg active close`, or a number like 0x10
+    SendMsg {
+        #[command(flatten)]
+        t: Target,
+        msg: String,
+        #[arg(default_value = "0", allow_hyphen_values = true)]
+        wparam: String,
+        #[arg(default_value = "0", allow_hyphen_values = true)]
+        lparam: String,
+    },
+    /// PostMessage (doesn't wait)
+    PostMsg {
+        #[command(flatten)]
+        t: Target,
+        msg: String,
+        #[arg(default_value = "0", allow_hyphen_values = true)]
+        wparam: String,
+        #[arg(default_value = "0", allow_hyphen_values = true)]
+        lparam: String,
+    },
     /// Wait until a matching window appears (exit 1 on timeout)
     Wait {
         #[command(flatten)]
@@ -725,6 +850,12 @@ struct ExecArgs {
     /// Working directory
     #[arg(long)]
     cwd: Option<String>,
+    /// Run as another user (replaces runas): PC\\name, name@domain or name
+    #[arg(long = "as", value_name = "USER", conflicts_with = "elevate")]
+    as_user: Option<String>,
+    /// Password for --as (asked for if missing)
+    #[arg(long, requires = "as_user")]
+    password: Option<String>,
     program: String,
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     args: Vec<String>,
@@ -973,14 +1104,30 @@ fn each(t: &Target, f: impl Fn(windows::Win32::Foundation::HWND) -> Result<()>) 
     Ok(0)
 }
 
+fn win_msg(t: &Target, msg: &str, wparam: &str, lparam: &str, post: bool) -> Result<i32> {
+    let m = window::parse_msg(msg)?;
+    let (wp, lp) = (window::parse_num(wparam)? as usize, window::parse_num(lparam)?);
+    for w in targets(t, false)? {
+        let r = window::send_msg(w, m, wp, lp, post)?;
+        if !post {
+            println!("{r}");
+        }
+    }
+    Ok(0)
+}
+
 fn read_input(src: &str) -> Result<String> {
-    if src == "-" {
+    let s = if src == "-" {
         let mut s = String::new();
         std::io::stdin().read_to_string(&mut s)?;
-        Ok(s)
+        s
     } else {
-        std::fs::read_to_string(src).with_context(|| format!("read {src}"))
-    }
+        std::fs::read_to_string(src).with_context(|| format!("read {src}"))?
+    };
+    // PowerShell 5.1 writes a byte-order mark before each write it pipes to a program (Notepad puts
+    // one in front of files); it would break the first line of a script. U+FEFF is invisible and
+    // never meaningful in a command, so drop every one.
+    Ok(if s.contains('\u{feff}') { s.replace('\u{feff}', "") } else { s })
 }
 
 /// Does this parse as an ncmd command line? (used to validate hotkey commands)
@@ -1014,7 +1161,7 @@ fn needs_desktop(c: &Cmd) -> bool {
             | Cmd::Brightness(_)
             | Cmd::SetDisplay(_)
             | Cmd::Lock
-            | Cmd::Screensaver
+            | Cmd::Screensaver { .. }
             | Cmd::Key(_)
             | Cmd::Type { .. }
             | Cmd::Mouse(_)
@@ -1212,6 +1359,23 @@ fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
                 }
                 WinCmd::Center(t) => each(&t, window::center),
                 WinCmd::SetTitle { t, title } => each(&t, |w| window::set_title(w, &title)),
+                WinCmd::ClickButton { t, button } => {
+                    for w in targets(&t, false)? {
+                        let b = window::click_button(w, &button)?;
+                        eprintln!("clicked '{b}'");
+                    }
+                    Ok(0)
+                }
+                WinCmd::ToggleHide(t) => {
+                    for w in targets(&t, true)? {
+                        let shown = window::toggle_hide(w)?;
+                        eprintln!("{}", if shown { "shown" } else { "hidden" });
+                    }
+                    Ok(0)
+                }
+                WinCmd::ClientSize { t, width, height } => each(&t, |w| window::set_client_size(w, width, height)),
+                WinCmd::SendMsg { t, msg, wparam, lparam } => win_msg(&t, &msg, &wparam, &lparam, false),
+                WinCmd::PostMsg { t, msg, wparam, lparam } => win_msg(&t, &msg, &wparam, &lparam, true),
                 WinCmd::Wait { t, timeout } => {
                     let start = std::time::Instant::now();
                     loop {
@@ -1294,6 +1458,15 @@ fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
             };
         }
 
+        Cmd::Exec(e) if e.as_user.is_some() => {
+            let user = e.as_user.unwrap();
+            let pw = match e.password {
+                Some(p) => p,
+                None => util::read_password(&format!("Password for {user}: "))?,
+            };
+            let code = process::exec_as(&user, &pw, &e.program, &e.args, e.cwd.as_deref(), e.wait)?;
+            return Ok(code.map(|c| c as i32).unwrap_or(0));
+        }
         Cmd::Exec(e) => {
             let code = process::exec(&process::ExecOpts {
                 program: &e.program,
@@ -1403,7 +1576,63 @@ fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
         Cmd::Reboot(a) => power::exit_windows(power::Exit::Reboot, a.force, a.delay, a.message.as_deref())?,
         Cmd::Logoff { force } => power::exit_windows(power::Exit::Logoff, force, 0, None)?,
         Cmd::AbortShutdown => power::abort_shutdown()?,
-        Cmd::Screensaver => power::screensaver()?,
+        Cmd::Screensaver { timeout: None, off: false, on: false, status: false } => power::screensaver()?,
+        Cmd::Screensaver { timeout, off, on, .. } => {
+            let active = if off { Some(false) } else if on { Some(true) } else { None };
+            let (t, a) = power::screensaver_settings(timeout, active)?;
+            if json {
+                println!("{{\"active\":{a},\"timeout_s\":{t}}}")
+            } else {
+                println!("screensaver {}, starts after {} s idle", if a { "on" } else { "off" }, t)
+            }
+        }
+        Cmd::Cdrom { action, drive } => {
+            let d = cdrom::door(drive.as_deref(), matches!(action, OpenClose::Open))?;
+            eprintln!("{d}: {}", if matches!(action, OpenClose::Open) { "opened" } else { "closed" });
+        }
+        Cmd::File(FileCmd::Time { path, modified, created, accessed, all, from }) => {
+            let p = std::path::absolute(&path)?;
+            if let Some(src) = from {
+                files::copy(&std::path::absolute(&src)?, &p)?;
+            } else if all.is_some() || modified.is_some() || created.is_some() || accessed.is_some() {
+                let t = |o: &Option<String>| o.as_deref().or(all.as_deref()).map(files::parse_time).transpose();
+                files::set(&p, t(&created)?, t(&modified)?, t(&accessed)?)?;
+            }
+            let t = files::get(&p)?;
+            if json {
+                print_json(&t)
+            } else {
+                println!("modified {}\ncreated  {}\naccessed {}", t.modified, t.created, t.accessed)
+            }
+        }
+        Cmd::Image(ImageCmd::Convert { files, to, width, height, quality }) => {
+            let o = image::Convert { width, height, quality };
+            let pairs: Vec<(std::path::PathBuf, std::path::PathBuf)> = match (&to, files.as_slice()) {
+                (Some(ext), many) => many
+                    .iter()
+                    .map(|f| {
+                        let s = std::path::absolute(f).unwrap_or_else(|_| f.into());
+                        let d = s.with_extension(ext.trim_start_matches('.'));
+                        (s, d)
+                    })
+                    .collect(),
+                (None, [a, b]) => vec![(std::path::absolute(a)?, std::path::absolute(b)?)],
+                (None, _) => bail!("give an input and an output file, or several inputs and --to <type>"),
+            };
+            for (src, dst) in pairs {
+                let (w, h) = image::convert(&src, &dst, &o)?;
+                println!("{} ({w}x{h})", dst.display());
+            }
+        }
+        Cmd::Shell { set_default: Some(s), .. } => println!("default shell: {}", winshell::set_default(&s)?),
+        Cmd::Shell { command, using, .. } => {
+            if command.is_empty() {
+                println!("default shell: {}  (ncmd shell \"<command>\", or `-` to read a script from stdin)", winshell::default_label());
+                return Ok(0);
+            }
+            let script = if command.len() == 1 && command[0] == "-" { read_input("-")? } else { command.join(" ") };
+            return winshell::run(&script, using.as_deref());
+        }
         Cmd::KeepAwake { seconds, display } => power::keep_awake(seconds, display),
 
         Cmd::Key(k) => {
@@ -1696,7 +1925,17 @@ fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
             };
             let shot = misc::capture(x, y, w, h)?;
             if let Some(f) = &s.file {
-                misc::save_png(&shot, f)?;
+                let fp = std::path::absolute(f)?;
+                if fp.extension().is_some_and(|e| !e.eq_ignore_ascii_case("png")) {
+                    // other formats: write a PNG, then let WIC convert it
+                    let tmp = fp.with_extension("ncmd-shot.png");
+                    misc::save_png(&shot, &tmp.display().to_string())?;
+                    let r = image::convert(&tmp, &fp, &image::Convert { width: None, height: None, quality: None });
+                    let _ = std::fs::remove_file(&tmp);
+                    r?;
+                } else {
+                    misc::save_png(&shot, f)?;
+                }
             }
             if s.clipboard {
                 misc::shot_to_clipboard(&shot)?;

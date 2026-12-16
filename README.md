@@ -49,6 +49,31 @@ itself and hands the command to the agent, which runs it and sends back output a
 * `ncmd agent status` / `agent start` / `agent stop`; `NCMD_NO_RELAY=1` disables relaying.
 * Updating over SSH (`ncmd install` with a newer exe) restarts the agent with the new version.
 
+## Control it from Linux (no SSH)
+On the Windows PC, once — from an elevated terminal (or over SSH as an admin), so it can add the
+firewall rule; nothing pops up:
+```
+ncmd remote on --password <something>     # and/or: ncmd remote key   (prints a shared key)
+```
+On Linux, download `ncmd-linux-x86_64` from the releases (rename it to `ncmd`, put it on PATH):
+```
+ncmd discover                     # finds Windows PCs with remote control on
+ncmd login gamingpc               # asks for the password once (or: --key ncmd-…)
+ncmd vol mute                     # runs on your default PC
+ncmd @gamingpc win list           # or on a specific one
+ncmd shell "Get-Process | select -first 5"    # any shell command, output comes back
+```
+* Anyone on your LAN **who knows the password or key** can send commands. The password is never
+  sent over the network and everything is encrypted (ChaCha20-Poly1305 with per-connection keys),
+  so someone listening on the Wi-Fi can't read commands, clipboard text or output.
+* Linux stores a derived key in `~/.config/ncmd/hosts.json` (readable only by you), not the password.
+* 5 wrong logins lock that computer out for a minute. The firewall rule only admits the local subnet.
+* `ncmd remote status` / `remote off` / `remote password` / `remote key --clear`.
+* If `ncmd discover` finds nothing but the PC is on: a firewall on the Linux side may drop the
+  replies (`sudo ufw allow 47801/udp`), or log in by address: `ncmd login 192.168.1.50`.
+* `ncmd shell` uses your default shell (PowerShell 7), falls back to Windows PowerShell 5.1 with
+  a warning, then cmd.exe. `ncmd shell --set-default cmd` changes it.
+
 ## Getting help
 ```
 ncmd                       # one-screen overview with examples, grouped by topic
@@ -128,6 +153,16 @@ Typing a NirCmd command by mistake (`ncmd setsysvolume 32768`) prints the ncmd e
 | `suspendprocess` / `resumeprocess` | `ncmd proc suspend game` / `ncmd proc resume game` |
 | `setprocessaffinity game 0 1` | `ncmd proc affinity game 0-1` |
 | `sysrefresh` / `shellrefresh` | `ncmd refresh` (`env`, `policy`, `intl`, `shell`) |
+| `setfiletime` / `setfilefoldertime` | `ncmd file time <path> --modified "2026-12-16 15:30"` (`--created`, `--accessed`, `--all now`) |
+| `clonefiletime` | `ncmd file time copy.txt --from original.txt` |
+| `convertimage` / `convertimages` | `ncmd image convert a.png b.jpg` (`--width`, `--quality`) / `ncmd image convert *.png --to jpg` |
+| `dlg` / `dlgany` | `ncmd win click-button "Save changes" "Don't save"` |
+| `win togglehide` / `win setclientsize` | `ncmd win toggle-hide …` / `ncmd win client-size … 1280 720` |
+| `win sendmsg` / `win postmsg` | `ncmd win send-msg active close` / `win post-msg` |
+| `runas` | `ncmd exec --as otheruser program` |
+| `screensavertimeout 600` | `ncmd screensaver --timeout 600` (`--off`, `--on`) |
+| `cdrom open` | `ncmd cdrom open` / `close` |
+| — | `ncmd shell "<command>"` — run a shell command, see the output (also from Linux) |
 | — | `ncmd hotkey add ctrl+alt+m vol mute` — global hotkeys for any ncmd command (`hotkey list/remove`) |
 | — | `ncmd media next` / `pause` / `toggle` / `info` (`--app spotify`) — whatever is playing |
 | — | `ncmd monitor input hdmi1` — switch monitor input over DDC/CI (no argument = show) |
@@ -179,6 +214,8 @@ Bad arguments are logged as errors, so typos from hotkey tools (AutoHotkey, etc.
 ## Code layout
 ```
 src/main.rs     entry point, command definitions, dispatch
+crates/proto/   LAN protocol (discovery, encrypted channel) shared by Windows and Linux
+crates/linux/   the native Linux `ncmd` (remote control client)
 src/cli/        help (overview, examples, NirCmd lookup)
 src/common/     logging, utilities, COM setup
 src/agent/      desktop agent for SSH (relay) and install / uninstall

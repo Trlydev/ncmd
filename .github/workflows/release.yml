@@ -20,18 +20,26 @@ jobs:
       - name: Toolchain
         run: |
           sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
-          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu --target x86_64-unknown-linux-gnu
       - name: Build
-        run: cargo build --release --locked --target x86_64-pc-windows-gnu
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-gnu
+          cargo build --release --locked -p ncmd-linux --target x86_64-unknown-linux-gnu
+      - name: Test (protocol)
+        run: cargo test --release --locked -p ncmd-proto --target x86_64-unknown-linux-gnu
       - name: Package
         run: |
           cp target/x86_64-pc-windows-gnu/release/ncmd.exe ncmd.exe
+          cp target/x86_64-unknown-linux-gnu/release/ncmd ncmd-linux-x86_64
           sha256sum ncmd.exe > ncmd.exe.sha256
+          sha256sum ncmd-linux-x86_64 > ncmd-linux-x86_64.sha256
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             ncmd.exe
             ncmd.exe.sha256
+            ncmd-linux-x86_64
+            ncmd-linux-x86_64.sha256
           generate_release_notes: true
       - name: Update Scoop manifest
         run: |

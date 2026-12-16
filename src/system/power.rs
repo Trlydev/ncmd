@@ -114,6 +114,31 @@ pub fn screensaver() -> Result<()> {
     Ok(())
 }
 
+/// Screensaver settings (replaces screensavertimeout): timeout in seconds and/or on/off.
+pub fn screensaver_settings(timeout_s: Option<u32>, active: Option<bool>) -> Result<(u32, bool)> {
+    let flags = SPIF_UPDATEINIFILE | SPIF_SENDCHANGE;
+    let policy = |e: windows::core::Error| {
+        if e.code() == windows::Win32::Foundation::ERROR_ACCESS_DISABLED_BY_POLICY.to_hresult() {
+            anyhow::anyhow!("the screensaver is controlled by Group Policy on this PC (an administrator's setting), so it can't be changed here")
+        } else {
+            e.into()
+        }
+    };
+    unsafe {
+        if let Some(t) = timeout_s {
+            SystemParametersInfoW(SPI_SETSCREENSAVETIMEOUT, t, None, flags).map_err(policy)?;
+        }
+        if let Some(a) = active {
+            SystemParametersInfoW(SPI_SETSCREENSAVEACTIVE, a as u32, None, flags).map_err(policy)?;
+        }
+        let mut t = 0u32;
+        let mut a = windows::core::BOOL(0);
+        SystemParametersInfoW(SPI_GETSCREENSAVETIMEOUT, 0, Some(&mut t as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))?;
+        SystemParametersInfoW(SPI_GETSCREENSAVEACTIVE, 0, Some(&mut a as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))?;
+        Ok((t, a.as_bool()))
+    }
+}
+
 /// Prevent sleep (and optionally display-off) for `secs` seconds, or until killed (0 = forever).
 pub fn keep_awake(secs: u64, display: bool) {
     let mut f = ES_CONTINUOUS | ES_SYSTEM_REQUIRED;

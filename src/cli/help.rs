@@ -35,10 +35,11 @@ const DIAG: &str = "Troubleshooting";
 const SETUP: &str = "Setup";
 const SYS: &str = "Registry, services & files";
 const HOTKEYS: &str = "Hotkeys & media";
+const REMOTE: &str = "Remote control (from Linux, no SSH)";
 
 /// Topics in overview order, with how many examples the overview shows for each.
 const TOPICS: &[(&str, usize)] =
-    &[(AUDIO, 6), (HOTKEYS, 4), (WIN, 7), (PROC, 5), (DISP, 7), (SYS, 6), (INPUT, 5), (CLIP, 2), (UI, 5), (SCRIPT, 3), (SETUP, 2), (DIAG, 3)];
+    &[(AUDIO, 6), (HOTKEYS, 4), (WIN, 7), (PROC, 5), (DISP, 7), (SYS, 6), (INPUT, 5), (CLIP, 2), (UI, 5), (SCRIPT, 3), (REMOTE, 3), (SETUP, 2), (DIAG, 3)];
 
 #[rustfmt::skip]
 static EXAMPLES: &[Ex] = &[
@@ -73,6 +74,10 @@ static EXAMPLES: &[Ex] = &[
     nx(WIN, "win restore notepad", "restore a minimized/maximized window", &["win normal"], ""),
     nx(WIN, "win flash chrome", "flash a window's taskbar button", &["win flash"], ""),
     ex(WIN, "win list", "list open windows"),
+    nx(WIN, "win click-button \"Save changes\" \"Don't save\"", "press a button in a dialog by its text", &["dlg", "dlgany"], "Works on classic dialogs (message boxes, most Win32 apps)."),
+    nx(WIN, "win toggle-hide notepad", "hide a window, or show it if hidden", &["win togglehide"], ""),
+    nx(WIN, "win client-size active 1280 720", "make the inside of a window exactly this size", &["win setclientsize"], ""),
+    nx(WIN, "win send-msg active close", "send a window message (or post-msg)", &["win sendmsg", "win postmsg"], "Message names like close, or numbers like 0x10."),
     ex(WIN, "win wait notepad --timeout 5000", "wait for a window to appear"),
     ex(WIN, "win info active", "details about a window (position, process, class)"),
 
@@ -84,6 +89,7 @@ static EXAMPLES: &[Ex] = &[
     nx(PROC, "proc priority obs high", "change a program's priority", &["setprocesspriority"], ""),
     nx(PROC, "proc suspend game", "freeze a program (proc resume unfreezes it)", &["suspendprocess", "resumeprocess"], ""),
     nx(PROC, "proc affinity game 0-3", "limit a program to some CPUs", &["setprocessaffinity"], "CPU list like 0,2-3 instead of a bit mask."),
+    nx(PROC, "exec --as admin2 notepad.exe", "run a program as another user (asks for the password)", &["runas"], ""),
     ex(PROC, "exec --wait setup.exe", "run and wait; exit code is the program's"),
     ex(PROC, "proc list", "list running processes"),
     ex(PROC, "proc wait-close setup --timeout 60000", "wait until a program exits"),
@@ -100,6 +106,8 @@ static EXAMPLES: &[Ex] = &[
     nx(DISP, "shutdown --delay 60 --message \"Saving...\"", "shut down after a countdown", &["initshutdown"], ""),
     nx(DISP, "abort-shutdown", "cancel a pending shutdown", &["abortshutdown"], ""),
     nx(DISP, "screensaver", "start the screensaver", &["screensaver"], ""),
+    nx(DISP, "screensaver --timeout 600", "start the screensaver after 10 minutes (--off / --on)", &["screensavertimeout"], ""),
+    nx(DISP, "cdrom open", "open the CD/DVD tray (close closes it)", &["cdrom"], ""),
     ex(DISP, "keep-awake 3600 --display", "keep the PC and screen awake for an hour"),
     ex(DISP, "monitor list", "list monitors"),
     ex(DISP, "monitor input hdmi1", "switch the monitor's input (DDC/CI): hdmi1, dp1, usbc …"),
@@ -118,6 +126,10 @@ static EXAMPLES: &[Ex] = &[
     nx(SYS, "service startup wsearch disabled", "change how a service starts", &[], ""),
     nx(SYS, "service list --running", "list services", &[], ""),
     nx(SYS, "shortcut --ncmd \"vol mute\" desktop --hotkey ctrl+alt+m", "a desktop shortcut / hotkey that runs an ncmd command", &["cmdshortcutkey"], ""),
+    nx(SYS, "file time report.docx --modified \"2026-12-16 15:30\"", "change a file's dates (no option = show them)", &["setfiletime", "setfilefoldertime"], "Times are local: now, 2026-12-16, \"2026-12-16 15:30\"; works on folders too."),
+    nx(SYS, "file time copy.txt --from original.txt", "copy all dates from another file", &["clonefiletime"], ""),
+    nx(SYS, "image convert photo.png photo.jpg --width 800", "convert / resize an image (png jpg bmp tif gif)", &["convertimage"], ""),
+    nx(SYS, "image convert *.png --to jpg", "convert many images at once", &["convertimages"], ""),
     nx(SYS, "refresh", "reload environment variables, policy, icons", &["shellrefresh"], ""),
     nx(INPUT, "key ctrl+shift+esc", "press a key combination", &["sendkeypress"], "Combos like ctrl+alt+del, win+d, f5, volup, playpause."),
     nx(INPUT, "type \"Grüße, 世界\"", "type any text into the focused window", &[], ""),
@@ -149,6 +161,12 @@ static EXAMPLES: &[Ex] = &[
     nx(SCRIPT, "script tasks.txt", "run commands from a file, one per line", &["script"], ""),
     ex(SCRIPT, "win list --json", "machine-readable output for any list/query"),
 
+    ex(REMOTE, "remote on --password <something>", "let the Linux `ncmd` control this PC over the LAN"),
+    ex(REMOTE, "remote key", "make a shared key instead of / besides a password"),
+    ex(REMOTE, "shell \"Get-Process | select -first 5\"", "run a shell command and see its output (works from Linux)"),
+    ex(REMOTE, "remote status", "on? listening? firewall? which login methods?"),
+    ex(REMOTE, "remote off", "stop accepting commands from the LAN"),
+    ex(REMOTE, "shell --set-default cmd", "pick the shell (default: PowerShell 7, then 5.1, then cmd)"),
     ex(SETUP, "install", "put ncmd on PATH; makes it work over SSH too (no prompts)"),
     ex(SETUP, "uninstall", "remove everything install set up"),
     ex(SETUP, "agent status", "is the desktop agent (used by SSH sessions) running?"),
@@ -162,10 +180,8 @@ static EXAMPLES: &[Ex] = &[
 
 /// NirCmd commands without an ncmd equivalent yet.
 static PLANNED: &[&str] = &[
-    "setfiletime", "clonefiletime", "setfilefoldertime", "filldelete", "runas", "runassystem",
-    "setprimarydisplay", "screensavertimeout", "cdrom", "convertimage", "convertimages", "dlg", "dlgany",
-    "setsubunitvolumedb", "win setstyle", "win setexstyle", "win removestyle", "win sendmsg", "win postmsg",
-    "win child", "win togglehide", "win setclientsize", "win iconize", "win activatelast",
+    "runassystem", "setprimarydisplay", "setsubunitvolumedb", "win setstyle", "win setexstyle",
+    "win removestyle", "win child", "win iconize", "win activatelast",
 ];
 /// NirCmd commands ncmd deliberately leaves out.
 static DROPPED: &[(&str, &str)] = &[
@@ -181,6 +197,7 @@ static DROPPED: &[(&str, &str)] = &[
     ("debugwrite", "use ncmd -v and ncmd log"),
     ("cmdwait", "use ncmd wait, or chain commands in a script"),
     ("paramsfile", "use ncmd script"),
+    ("filldelete", "overwriting a file doesn't erase it on SSDs (wear levelling), so it would give a false sense of security; use full-disk encryption (BitLocker)"),
 ];
 
 // ------------------------------------------------------------------ output
@@ -415,7 +432,9 @@ mod tests {
         assert!(matches!(lookup_nircmd(&s(&["SetSysVolume", "32768"])), Some(Nir::Mapped(h)) if h[0].cmd == "vol set 50"));
         assert!(matches!(lookup_nircmd(&s(&["win", "settopmost"])), Some(Nir::Mapped(h)) if h[0].cmd.starts_with("win top")));
         assert!(matches!(lookup_nircmd(&s(&["regsetval"])), Some(Nir::Mapped(h)) if h[0].cmd.starts_with("reg set")));
-        assert!(matches!(lookup_nircmd(&s(&["setfiletime"])), Some(Nir::Planned(_))));
+        assert!(matches!(lookup_nircmd(&s(&["setfiletime"])), Some(Nir::Mapped(_))));
+        assert!(matches!(lookup_nircmd(&s(&["setprimarydisplay"])), Some(Nir::Planned(_))));
+        assert!(matches!(lookup_nircmd(&s(&["filldelete"])), Some(Nir::Dropped(..))));
         assert!(matches!(lookup_nircmd(&s(&["rasdial"])), Some(Nir::Dropped(..))));
         assert!(lookup_nircmd(&s(&["vol"])).is_none());
     }

@@ -34,6 +34,8 @@ public static class W {
     public static RECT Frame(IntPtr h) { RECT r; DwmGetWindowAttribute(h, 9, out r, 16); return r; }
     public static string Cursor() { POINT p; GetCursorPos(out p); return p.X + " " + p.Y; }
     [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out RECT r);
+    public static string Client(IntPtr h) { RECT r; GetClientRect(h, out r); return (r.R - r.L) + "x" + (r.B - r.T); }
     [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr h, int id);
 }
 '@
@@ -517,6 +519,88 @@ Check 'agent autostart off/on' {
     Assert ($sw.ElapsedMilliseconds -lt 3000) "logon start didn't exit"
     N0 agent autostart on | Out-Null
     (N0 agent autostart) -match 'on'
+}
+
+# ======================================================================== v0.5.0
+Check 'file time set/show/copy' {
+    $f = "$tmp\times.txt"; Set-Content $f x; $g = "$tmp\times2.txt"; Set-Content $g y
+    N0 file time $f --modified '2020-01-02 03:04:05' --created '2019-05-06 07:08:09' | Out-Null
+    $i = Get-Item $f
+    Assert ($i.LastWriteTime -eq [datetime]'2020-01-02 03:04:05') "modified = $($i.LastWriteTime)"
+    Assert ($i.CreationTime -eq [datetime]'2019-05-06 07:08:09') "created = $($i.CreationTime)"
+    Assert ((J file time $f).modified -eq '2020-01-02 03:04:05') "json"
+    N0 file time $g --from $f | Out-Null
+    Assert ((Get-Item $g).LastWriteTime -eq $i.LastWriteTime) "clone"
+    New-Item -ItemType Directory "$tmp\tdir" -Force | Out-Null
+    N0 file time "$tmp\tdir" --all '2018-01-01' | Out-Null
+    Assert ((Get-Item "$tmp\tdir").LastWriteTime -eq [datetime]'2018-01-01') "folder"
+    N file time $f --modified yesterday | Out-Null; ($global:rc -ne 0) -and ($global:err -match '2026-12-16')
+}
+Check 'image convert / resize / quality / batch' {
+    N0 screenshot "$tmp\src.png" --region 0 0 400 300 | Out-Null
+    N0 image convert "$tmp\src.png" "$tmp\out.jpg" | Out-Null
+    $b = [IO.File]::ReadAllBytes("$tmp\out.jpg"); Assert ($b[0] -eq 0xFF -and $b[1] -eq 0xD8) "not a JPEG"
+    $o = N0 image convert "$tmp\src.png" "$tmp\small.png" --width 100
+    Assert ($o -match '100x75') "resize keeps aspect: $o"
+    N0 image convert "$tmp\src.png" "$tmp\q20.jpg" --quality 20 | Out-Null
+    N0 image convert "$tmp\src.png" "$tmp\q95.jpg" --quality 95 | Out-Null
+    Assert ((Get-Item "$tmp\q20.jpg").Length -lt (Get-Item "$tmp\q95.jpg").Length) "quality has no effect"
+    Copy-Item "$tmp\src.png" "$tmp\b1.png"; Copy-Item "$tmp\src.png" "$tmp\b2.png"
+    N0 image convert "$tmp\b1.png" "$tmp\b2.png" --to bmp | Out-Null
+    Assert ((Test-Path "$tmp\b1.bmp") -and (Test-Path "$tmp\b2.bmp")) "batch"
+    N image convert "$tmp\src.png" "$tmp\x.xyz" | Out-Null; Assert ($global:rc -ne 0) "unknown ext should fail"
+    N0 screenshot "$tmp\shot.jpg" --region 0 0 64 48 | Out-Null
+    $img = [Drawing.Image]::FromFile("$tmp\shot.jpg"); $ok = ($img.RawFormat.Guid -eq [Drawing.Imaging.ImageFormat]::Jpeg.Guid) -and $img.Width -eq 64; $img.Dispose(); $ok
+}
+Check 'win click-button (dlg)' {
+    $p = NStart msgbox 'Continue?' --title ncmd-test-cb --buttons yesno
+    Assert (WaitFor { N win exists exact:ncmd-test-cb | Out-Null; $global:rc -eq 0 } 5000) "no dialog"
+    N win click-button exact:ncmd-test-cb maybe | Out-Null
+    Assert ($global:rc -ne 0 -and $global:err -match 'buttons: yes, no') "bad name: $global:err"
+    N0 win click-button exact:ncmd-test-cb NO | Out-Null
+    Assert ($p.WaitForExit(5000)) "dialog didn't close"; $p.ExitCode -eq 7
+}
+Check 'win toggle-hide / client-size / send-msg' {
+    $A2 = TestWindow 'ncmd-test-C'
+    N0 win toggle-hide ncmd-test-C | Out-Null; Assert (-not [W]::IsWindowVisible($A2)) "not hidden"
+    N0 win toggle-hide ncmd-test-C | Out-Null; Assert ([W]::IsWindowVisible($A2)) "not shown again"
+    N0 win client-size ncmd-test-C 420 260 | Out-Null; Assert ([W]::Client($A2) -eq '420x260') "client $([W]::Client($A2))"
+    $len = N0 win send-msg ncmd-test-C 0x000E      # WM_GETTEXTLENGTH
+    Assert ($len -eq '11') "WM_GETTEXTLENGTH = $len"
+    N0 win post-msg ncmd-test-C close | Out-Null
+    WaitFor { -not [W]::IsWindow($A2) } 5000
+}
+Check 'cdrom open/close' {
+    $d = (Get-CimInstance Win32_CDROMDrive | Select -First 1).Drive
+    if (-not $d) { return 'SKIP no optical drive' }
+    N0 cdrom open | Out-Null; N0 cdrom close $d | Out-Null
+    N cdrom open Q | Out-Null; ($global:rc -ne 0) -and ($global:err -match 'not an optical drive')
+}
+Check 'screensaver settings' {
+    $before = J screensaver --status
+    N0 screensaver --timeout 900 | Out-Null
+    $now = J screensaver --status
+    N0 screensaver --timeout $before.timeout_s | Out-Null
+    Assert ($now.timeout_s -eq 900) "timeout $($now.timeout_s)"
+    # the test VM disables the screensaver by Group Policy: switching it on must explain that
+    N screensaver --on | Out-Null
+    ($global:rc -eq 0) -or ($global:err -match 'Group Policy')
+}
+Check 'shell: PowerShell fallback + exit code + UTF-8' {
+    $o = N shell 'Write-Output "héllo ✓"; exit 3'
+    Assert ($global:rc -eq 3) "exit $global:rc"
+    Assert ($o -eq 'héllo ✓') "output [$o]"
+    # pwsh isn't installed in the VM: expect the 5.1 fallback warning
+    if (Get-Command pwsh -ErrorAction SilentlyContinue) { $true } else { $global:err -match 'Windows PowerShell 5.1' }
+}
+Check 'shell: --using cmd, multi-line script, set-default' {
+    $o = N shell --using cmd 'echo hi & exit /b 4'; Assert ($global:rc -eq 4 -and $o -eq 'hi') "cmd: $o / $global:rc"
+    Set-Content "$tmp\script.ps1" "`$a = 20`n`$b = 22`nWrite-Output (`$a + `$b)"
+    $o = (Get-Content "$tmp\script.ps1" -Raw) | & $Exe shell --using powershell -; Assert ("$o".Trim() -eq '42') "script: $o"
+    N0 shell --set-default cmd | Out-Null
+    $o = N shell 'echo %OS%'; $ok = $o -eq 'Windows_NT'
+    N0 shell --set-default pwsh | Out-Null
+    $ok
 }
 
 Write-Output ""
