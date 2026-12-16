@@ -38,6 +38,9 @@ pub const OUT: u8 = 1;
 pub const ERR: u8 = 2;
 pub const EXIT: u8 = 3;
 pub const REFUSED: u8 = 4;
+/// Interactive terminal (`ncmd root`), client → server: keystrokes / terminal size (cols:u16le rows:u16le).
+pub const IN: u8 = 5;
+pub const RESIZE: u8 = 6;
 
 pub type Secret = [u8; 32];
 
@@ -81,6 +84,28 @@ pub struct Request {
     pub args: Vec<String>,
     #[serde(default)]
     pub stdin: Option<String>,
+    /// Set = start an interactive shell in a pseudo-terminal of this size (args ignored); then
+    /// the client sends IN / RESIZE frames and the server streams OUT frames, then EXIT.
+    #[serde(default)]
+    pub pty: Option<PtySize>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PtySize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl PtySize {
+    pub fn to_bytes(self) -> [u8; 4] {
+        let mut b = [0u8; 4];
+        b[..2].copy_from_slice(&self.cols.to_le_bytes());
+        b[2..].copy_from_slice(&self.rows.to_le_bytes());
+        b
+    }
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        (b.len() >= 4).then(|| PtySize { cols: u16::from_le_bytes([b[0], b[1]]), rows: u16::from_le_bytes([b[2], b[3]]) })
+    }
 }
 
 // ------------------------------------------------------------------ secrets
@@ -176,6 +201,11 @@ impl<W: Write> Sender<W> {
 }
 
 impl<R: Read> Receiver<R> {
+    /// The underlying reader (e.g. to change a socket's read timeout after the handshake).
+    pub fn get_ref(&self) -> &R {
+        self.r.get_ref()
+    }
+
     /// Next frame. Err on EOF, tampering, replay/reordering, or a wrong secret.
     pub fn recv(&mut self) -> Result<Vec<u8>> {
         let mut len = [0u8; 4];
@@ -335,7 +365,7 @@ mod tests {
         let s = TcpStream::connect(addr)?;
         let (r, hello) = client_hello(s.try_clone()?)?;
         let secret = secret_for(&hello);
-        let (mut rx, _tx) = client_finish(r, s, &hello, auth, &secret, &Request { args: vec!["vol".into(), "mute".into()], stdin: None })?;
+        let (mut rx, _tx) = client_finish(r, s, &hello, auth, &secret, &Request { args: vec!["vol".into(), "mute".into()], stdin: None, pty: None })?;
         let mut out = String::new();
         let code = loop {
             let f = rx.recv()?;

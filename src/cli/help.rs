@@ -39,7 +39,7 @@ const REMOTE: &str = "Remote control (from Linux, no SSH)";
 
 /// Topics in overview order, with how many examples the overview shows for each.
 const TOPICS: &[(&str, usize)] =
-    &[(AUDIO, 6), (HOTKEYS, 4), (WIN, 7), (PROC, 5), (DISP, 7), (SYS, 6), (INPUT, 5), (CLIP, 2), (UI, 5), (SCRIPT, 3), (REMOTE, 3), (SETUP, 2), (DIAG, 3)];
+    &[(AUDIO, 6), (HOTKEYS, 4), (WIN, 7), (PROC, 5), (DISP, 7), (SYS, 6), (INPUT, 5), (CLIP, 2), (UI, 5), (SCRIPT, 3), (REMOTE, 5), (SETUP, 3), (DIAG, 3)];
 
 #[rustfmt::skip]
 static EXAMPLES: &[Ex] = &[
@@ -164,12 +164,18 @@ static EXAMPLES: &[Ex] = &[
     ex(REMOTE, "remote on --password <something>", "let the Linux `ncmd` control this PC over the LAN"),
     ex(REMOTE, "remote key", "make a shared key instead of / besides a password"),
     ex(REMOTE, "shell \"Get-Process | select -first 5\"", "run a shell command and see its output (works from Linux)"),
+    ex(REMOTE, "discover", "find PCs on the LAN with remote control on"),
+    ex(REMOTE, "login gamingpc", "log in to another PC once (asks its password; --key for a shared key)"),
+    ex(REMOTE, "@gamingpc vol mute", "run any command on a PC you logged in to"),
+    ex(REMOTE, "root gamingpc", "interactive shell on that PC, like SSH (`exit` leaves)"),
+    ex(REMOTE, "hosts", "PCs you're logged in to"),
     ex(REMOTE, "remote status", "on? listening? firewall? which login methods?"),
     ex(REMOTE, "remote off", "stop accepting commands from the LAN"),
     ex(REMOTE, "shell --set-default cmd", "pick the shell (default: PowerShell 7, then 5.1, then cmd)"),
     ex(SETUP, "install", "put ncmd on PATH; makes it work over SSH too (no prompts)"),
     ex(SETUP, "uninstall", "remove everything install set up"),
     ex(SETUP, "agent status", "is the desktop agent (used by SSH sessions) running?"),
+    ex(SETUP, "update", "update to the latest release (checksum-verified)"),
     ex(SETUP, "agent start", "start the agent now (it normally starts at logon)"),
     ex(SETUP, "agent autostart off", "don't start the agent at logon (on turns it back on)"),
 
@@ -413,7 +419,11 @@ mod tests {
     #[test]
     fn examples_parse() {
         for e in EXAMPLES {
-            let args = crate::util::split_line(e.cmd);
+            let mut args = crate::util::split_line(e.cmd);
+            // `@pc <command>` runs <command> on another PC: check the command itself
+            if args.first().is_some_and(|a| a.starts_with('@')) {
+                args.remove(0);
+            }
             let r = crate::Cli::try_parse_from(std::iter::once("ncmd".to_string()).chain(args));
             assert!(r.is_ok(), "example `ncmd {}` does not parse: {}", e.cmd, r.err().unwrap());
         }

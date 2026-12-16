@@ -366,11 +366,12 @@ dependencies = [
 
 [[package]]
 name = "ncmd"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
  "embed-manifest",
+ "ncmd-client",
  "ncmd-proto",
  "png",
  "serde",
@@ -380,20 +381,33 @@ dependencies = [
 ]
 
 [[package]]
-name = "ncmd-linux"
-version = "0.5.0"
+name = "ncmd-client"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "if-addrs",
+ "libc",
  "ncmd-proto",
  "rpassword",
+ "serde",
+ "serde_json",
+ "sha2",
+ "windows",
+]
+
+[[package]]
+name = "ncmd-linux"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "ncmd-client",
  "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "ncmd-proto"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "chacha20poly1305",

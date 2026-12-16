@@ -341,7 +341,7 @@ pub fn start_listeners() {
             std::thread::spawn(move || {
                 let ip = s.peer_addr().map(|a| a.ip()).unwrap_or(IpAddr::from([0, 0, 0, 0]));
                 if let Err(e) = serve_conn(s, &me, ip) {
-                    debug!("remote: {ip}: {e:#}");
+                    warn!("remote: {ip}: {e:#}");
                 }
             });
         }
@@ -353,9 +353,15 @@ fn serve_conn(s: TcpStream, me: &proto::ServerIdentity, ip: IpAddr) -> Result<()
         warn!("remote: {ip} is locked out after repeated failed logins");
         return Ok(());
     }
-    s.set_read_timeout(Some(Duration::from_secs(15)))?;
-    let (mut rx, tx, req) = match proto::server_handshake(s.try_clone()?, s.try_clone()?, me) {
+    let r = s.try_clone()?;
+    r.set_read_timeout(Some(Duration::from_secs(15)))?; // only for the handshake
+    let (mut rx, tx, req) = match proto::server_handshake(r, s.try_clone()?, me) {
         Ok(x) => x,
+        // a client that only read our hello (e.g. `ncmd login` looking up the salt) isn't a failed login
+        Err(e) if e.to_string().contains("closed during handshake") => {
+            debug!("remote: {ip} hung up after the hello");
+            return Ok(());
+        }
         Err(e) => {
             note_failure(ip);
             warn!("remote: login from {ip} failed: {e:#}");
@@ -363,7 +369,17 @@ fn serve_conn(s: TcpStream, me: &proto::ServerIdentity, ip: IpAddr) -> Result<()
             return Ok(());
         }
     };
+    // the handshake timeout must not apply to the session: clear it on the copy that reads
+    // (on Windows each socket handle keeps its own timeout)
     s.set_read_timeout(None)?;
+    rx.get_ref().set_read_timeout(None)?;
+    if let Some(size) = req.pty {
+        info!("remote: {ip} opens an interactive shell");
+        let tx = Arc::new(Mutex::new(tx));
+        let code = crate::agent::pty::run(size, rx, tx.clone())?;
+        tx.lock().unwrap().frame(proto::EXIT, &code.to_le_bytes())?;
+        return Ok(());
+    }
     info!("remote: {ip} runs {:?}", req.args);
     let gone = Arc::new(AtomicBool::new(false));
     // the client sends nothing more; a read returning means it hung up (Ctrl+C) -> stop the command

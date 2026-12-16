@@ -166,6 +166,26 @@ Check 'proc kill --tree' {
     Start-Sleep -Milliseconds 300
     -not (Get-Process -Id $child.ProcessId -ErrorAction SilentlyContinue)
 }
+Check 'proc kill --tree spares reused-pid "children"' {
+    # An orphan keeps its dead parent's pid as "parent id". When Windows hands that pid to a new
+    # process, `kill --tree` on the new one must not take the orphan along.
+    $orphan = Start-Process cmd -ArgumentList '/c start "" /b ping -n 120 127.0.0.1 & exit' -PassThru -WindowStyle Hidden
+    $orphan.WaitForExit(); Start-Sleep -Milliseconds 300
+    $ping = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($orphan.Id) and Name='PING.EXE'"
+    Assert $ping "setup: no orphaned ping"
+    $reuse = $null; $tries = @()
+    for ($i = 0; $i -lt 300 -and -not $reuse; $i++) {
+        $p = Start-Process cmd -ArgumentList '/c ping -n 60 127.0.0.1 >nul' -PassThru -WindowStyle Hidden
+        if ($p.Id -eq $orphan.Id) { $reuse = $p } else { $tries += $p }
+    }
+    $tries | % { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
+    if (-not $reuse) { Stop-Process -Id $ping.ProcessId -Force; return "SKIP Windows didn't reuse pid $($orphan.Id) within 300 processes" }
+    N0 proc kill $reuse.Id --tree | Out-Null
+    $alive = [bool](Get-Process -Id $ping.ProcessId -ErrorAction SilentlyContinue)
+    Stop-Process -Id $ping.ProcessId -Force -ErrorAction SilentlyContinue
+    Assert $alive "the orphan was killed as a fake child"
+    -not (Get-Process -Id $reuse.Id -ErrorAction SilentlyContinue)
+}
 Check 'proc wait-close timeout' { $p = Start-Process ping -ArgumentList '-n 30 127.0.0.1' -PassThru -WindowStyle Hidden; N proc wait-close $p.Id --timeout 300 | Out-Null; $r = $global:rc; $p.Kill(); $r -eq 1 }
 Check 'exec --wait exit code' { N exec --wait --show hidden cmd /c exit 7 | Out-Null; $global:rc -eq 7 }
 Check 'exec args with spaces' { N0 exec --wait --show hidden cmd /c "echo a b> `"$tmp\e.txt`"" | Out-Null; (Get-Content "$tmp\e.txt" -Raw).Trim() -eq 'a b' }
@@ -495,18 +515,24 @@ Check 'media: nothing playing is explained' {
     N media pause | Out-Null; ($global:rc -ne 0) -and ($global:err -match 'nothing is playing')
 }
 Check 'media info/pause/toggle/stop via Media Player' {
-    N0 exec "$env:SystemRoot\Media\Alarm10.wav" | Out-Null
-    Assert (WaitFor { (N media info --json) -match '"playing"' } 10000) "Media Player never reported playing"
-    $i = J media info
-    Assert ($i.app -eq 'Media Player' -and $i.title -eq 'Alarm10') "info: $($i.app) / $($i.title)"
-    N0 media pause | Out-Null; Assert (WaitFor { (J media info).status -eq 'paused' } 3000) "not paused"
-    N0 media toggle | Out-Null; Assert (WaitFor { (J media info).status -eq 'playing' } 3000) "toggle didn't resume"
-    Assert ((N0 media list) -match 'Media Player') "list"
-    N0 media info --app 'media player' | Out-Null
-    N media info --app spotify | Out-Null; Assert ($global:rc -ne 0 -and $global:err -match "no media app matching") "--app mismatch"
-    N0 media pause | Out-Null
-    Get-Process Microsoft.Media.Player -ErrorAction SilentlyContinue | Stop-Process -Force
-    $true
+    # the longest sound Windows ships, so it can't end between pause and resume
+    $snd = Get-ChildItem "$env:SystemRoot\Media\*.wav" | Sort-Object Length -Descending | Select-Object -First 1
+    try {
+        N0 exec $snd.FullName | Out-Null
+        Assert (WaitFor { (N media info --json) -match '"playing"' } 10000) "Media Player never reported playing"
+        $i = J media info
+        Assert ($i.app -eq 'Media Player' -and $i.title -eq $snd.BaseName) "info: $($i.app) / $($i.title)"
+        N0 media pause | Out-Null; Assert (WaitFor { (J media info).status -eq 'paused' } 3000) "not paused"
+        N0 media toggle | Out-Null; Assert (WaitFor { (J media info).status -eq 'playing' } 3000) "toggle didn't resume"
+        Assert ((N0 media list) -match 'Media Player') "list"
+        N0 media info --app 'media player' | Out-Null
+        N media info --app spotify | Out-Null; Assert ($global:rc -ne 0 -and $global:err -match "no media app matching") "--app mismatch"
+        N0 media pause | Out-Null
+        $true
+    } finally {
+        Get-Process Microsoft.Media.Player -ErrorAction SilentlyContinue | Stop-Process -Force
+        Start-Sleep -Milliseconds 800
+    }
 }
 
 # ======================================================================== monitor input / agent autostart

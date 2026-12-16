@@ -55,14 +55,21 @@ firewall rule; nothing pops up:
 ```
 ncmd remote on --password <something>     # and/or: ncmd remote key   (prints a shared key)
 ```
-On Linux, download `ncmd-linux-x86_64` from the releases (rename it to `ncmd`, put it on PATH):
+On Linux, download `ncmd-linux-x86_64` from the releases, then let it install itself:
+```
+chmod +x ncmd-linux-x86_64 && ./ncmd-linux-x86_64 install     # -> ~/.local/bin/ncmd
+ncmd update                       # later: latest release, checksum-verified
+```
 ```
 ncmd discover                     # finds Windows PCs with remote control on
 ncmd login gamingpc               # asks for the password once (or: --key ncmd-…)
 ncmd vol mute                     # runs on your default PC
 ncmd @gamingpc win list           # or on a specific one
 ncmd shell "Get-Process | select -first 5"    # any shell command, output comes back
+ncmd root                         # interactive shell on the PC, like SSH (`exit` leaves)
 ```
+Windows `ncmd.exe` has the same client commands — `ncmd discover`, `ncmd login <pc>`,
+`ncmd @<pc> <command>`, `ncmd root <pc>` — so one Windows PC can control another.
 * Anyone on your LAN **who knows the password or key** can send commands. The password is never
   sent over the network and everything is encrypted (ChaCha20-Poly1305 with per-connection keys),
   so someone listening on the Wi-Fi can't read commands, clipboard text or output.
@@ -71,6 +78,10 @@ ncmd shell "Get-Process | select -first 5"    # any shell command, output comes 
 * `ncmd remote status` / `remote off` / `remote password` / `remote key --clear`.
 * If `ncmd discover` finds nothing but the PC is on: a firewall on the Linux side may drop the
   replies (`sudo ufw allow 47801/udp`), or log in by address: `ncmd login 192.168.1.50`.
+* `ncmd root` runs your shell in a real Windows pseudo-console (colours, arrow keys, tab completion,
+  Ctrl+C, window resizing). It runs as the logged-in user, not as administrator.
+* `ncmd update` (Windows: for a downloaded / `ncmd install`ed copy; Scoop installs use
+  `scoop update ncmd`).
 * `ncmd shell` uses your default shell (PowerShell 7), falls back to Windows PowerShell 5.1 with
   a warning, then cmd.exe. `ncmd shell --set-default cmd` changes it.
 

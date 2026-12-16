@@ -193,3 +193,22 @@ mod tests {
         assert!(Shell::Custom(PathBuf::from(r"C:\x\pwsh.exe")).is_powershell());
     }
 }
+
+/// Interactive shells to try for `ncmd root`, best first: (label, command line).
+pub fn interactive_candidates() -> Vec<(String, String)> {
+    let first = configured().unwrap_or(Shell::Pwsh);
+    let mut order = vec![first];
+    for s in [Shell::WinPowershell, Shell::Cmd] {
+        if !order.contains(&s) {
+            order.push(s);
+        }
+    }
+    order
+        .into_iter()
+        .map(|s| {
+            let exe = s.exe().display().to_string();
+            let line = if s.is_powershell() { format!("\"{exe}\" -NoLogo") } else { format!("\"{exe}\"") };
+            (s.label(), line)
+        })
+        .collect()
+}

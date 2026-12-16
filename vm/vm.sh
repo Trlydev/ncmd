@@ -180,6 +180,15 @@ test)
             rc=0; "$LX" win exists nosuch-xyz >/dev/null 2>&1 || rc=$?; r "linux: exit code" "$rc" "1"
             r "linux: stdin + unicode" "$(echo 'piped ✓' | "$LX" clip set - && "$LX" clip get)" "piped ✓"
             r "linux: shell" "$("$LX" shell --using cmd 'echo from-linux' 2>/dev/null)" "from-linux"
+            r "linux: long command (> handshake timeout)" "$("$LX" wait 17000 >/dev/null 2>&1; echo $?)" "0"
+            rc=0; out=$(python3 -I "$ROOT/vm/root_test.py" "$LX" root 2>&1) || rc=$?
+            r "linux: ncmd root (interactive shell)" "$rc" "0"; [[ $rc != 0 ]] && echo "$out" | grep -v "^PASS"
+            # Windows ncmd.exe as a client of its own agent
+            r "windows client: discover" "$(vssh 'ncmd discover' | grep -c '^vmpc ')" "1"
+            r "windows client: login" "$(vssh 'ncmd login vmpc --password vm-test-pass' | cut -c1-17)" "logged in to 'vmp"
+            r "windows client: @pc" "$(vssh 'ncmd @vmpc win list' | grep -c 'Program Manager')" "1"
+            rc=0; out=$(python3 -I "$ROOT/vm/root_test.py" --no-exit-code ssh "${SSHOPTS[@]/BatchMode=yes/BatchMode=no}" -tt "$(target)" ncmd root vmpc 2>&1) || rc=$?
+            r "windows client: ncmd root" "$rc" "0"; [[ $rc != 0 ]] && echo "$out" | grep -v "^PASS"
             r "linux: wrong password" "$("$LX" login vmpc --password nope 2>&1 | grep -c 'wrong password')" "1"
             vssh 'ncmd remote off' >/dev/null 2>&1 || echo "FAIL  ssh: remote off"
             rc=0; "$LX" mouse pos >/dev/null 2>&1 || rc=$?; r "linux: remote off refuses" "$rc" "1"

@@ -7,6 +7,7 @@ mod cli;
 mod desktop;
 mod devices;
 mod system;
+mod update;
 
 // Flat aliases so every module can say crate::util, crate::window, … regardless of folder.
 use agent::install;
@@ -77,7 +78,40 @@ enum Cmd {
         #[arg(long)]
         agent_only: bool,
     },
-    /// Let the native Linux `ncmd` control this PC over the LAN, no SSH (password or shared key)
+    /// Find PCs on the LAN that have `ncmd remote on`
+    Discover,
+    /// Log in to another PC's ncmd once: `ncmd login gamingpc` (asks for its password; or --key)
+    Login {
+        /// PC name from `ncmd discover`, or an IP address
+        target: String,
+        /// Shared key from `ncmd remote key` on that PC
+        #[arg(long, conflicts_with = "password")]
+        key: Option<String>,
+        /// Password (for scripts; it lands in your shell history)
+        #[arg(long)]
+        password: Option<String>,
+    },
+    /// Forget a PC you logged in to
+    Logout { target: String },
+    /// PCs you're logged in to (* = default)
+    Hosts,
+    /// Set the default PC for `ncmd @` (no name: list your PCs)
+    Default { target: Option<String> },
+    /// Interactive shell on another PC, like SSH: `ncmd root gamingpc` (or `ncmd @gamingpc root`)
+    Root {
+        /// PC you logged in to (default: your default PC)
+        target: Option<String>,
+    },
+    /// Update ncmd to the latest release (checksum-verified; Scoop installs: `scoop update ncmd`)
+    Update {
+        /// Only say whether an update exists
+        #[arg(long)]
+        check: bool,
+        /// Reinstall even if already up to date
+        #[arg(long)]
+        force: bool,
+    },
+    /// Let other PCs' ncmd (Linux or Windows) control this PC over the LAN (password or shared key)
     #[command(subcommand)]
     Remote(RemoteCmd),
     /// The desktop agent that runs commands for SSH sessions: status / stop
@@ -1187,6 +1221,27 @@ fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
         }
         Cmd::Uninstall { agent_only: true } => install::uninstall_agent()?,
         Cmd::Uninstall { agent_only: false } => install::uninstall()?,
+        Cmd::Discover => return ncmd_client::cmd_discover(),
+        Cmd::Login { target, key, password } => {
+            let cred = match (key, password) {
+                (Some(k), _) => ncmd_client::Cred::Key(k),
+                (None, Some(p)) => ncmd_client::Cred::Password(p),
+                (None, None) => ncmd_client::Cred::Ask,
+            };
+            return ncmd_client::cmd_login(&target, cred);
+        }
+        Cmd::Logout { target } => return ncmd_client::cmd_logout(&target),
+        Cmd::Hosts => {
+            if json {
+                print_json(&ncmd_client::host_list());
+                return Ok(0);
+            }
+            return ncmd_client::cmd_hosts();
+        }
+        Cmd::Default { target: Some(t) } => return ncmd_client::cmd_default(&t),
+        Cmd::Default { target: None } => return ncmd_client::cmd_hosts(),
+        Cmd::Update { check, force } => return update::run(check, force),
+        Cmd::Root { target } => return ncmd_client::root(target.as_deref()),
         Cmd::Remote(r) => match r {
             RemoteCmd::On { password, name } => agent::remote::on(password, name)?,
             RemoteCmd::Off => agent::remote::off()?,
@@ -2038,6 +2093,18 @@ fn main() -> ExitCode {
     if raw.is_empty() {
         help::overview();
         return ExitCode::SUCCESS;
+    }
+    // `ncmd @gamingpc vol mute`: run on another PC you logged in to
+    if let Some(t) = raw[0].strip_prefix('@') {
+        log::init(false);
+        let r = if raw.len() < 2 { Err(anyhow::anyhow!("ncmd @{t} <command…>")) } else { ncmd_client::run(Some(t), raw[1..].to_vec()) };
+        return match r {
+            Ok(c) => ExitCode::from(c.clamp(0, 255) as u8),
+            Err(e) => {
+                eprintln!("ncmd: {e:#}");
+                ExitCode::from(1)
+            }
+        };
     }
     let cli = match Cli::try_parse() {
         Ok(c) => c,

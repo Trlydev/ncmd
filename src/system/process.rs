@@ -70,6 +70,19 @@ pub fn kill_pid(pid: u32) -> Result<()> {
     }
 }
 
+/// Process creation time (FILETIME ticks), if we may query it.
+fn created(pid: u32) -> Option<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let r = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u);
+        let _ = CloseHandle(h);
+        r.ok()?;
+        Some(((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64)
+    }
+}
+
 pub fn kill(target: &str, tree: bool) -> Result<usize> {
     let all = list()?;
     let roots = resolve(target)?;
@@ -78,12 +91,19 @@ pub fn kill(target: &str, tree: bool) -> Result<usize> {
     }
     let mut pids: Vec<u32> = roots.iter().map(|p| p.pid).collect();
     if tree {
+        // Windows reuses process ids, and a process keeps its parent's id after the parent exits:
+        // something started long ago by a *previous* owner of this pid would look like a child.
+        // A real child is always created after its parent, so require that.
         let mut i = 0;
         while i < pids.len() {
             let parent = pids[i];
+            let parent_born = created(parent);
             for p in &all {
                 if p.ppid == parent && p.pid != parent && !pids.contains(&p.pid) {
-                    pids.push(p.pid);
+                    match (parent_born, created(p.pid)) {
+                        (Some(pb), Some(cb)) if cb >= pb => pids.push(p.pid),
+                        (pb, cb) => debug!("proc: pid {} has parent id {parent} but isn't its child (created {cb:?} vs parent {pb:?})", p.pid),
+                    }
                 }
             }
             i += 1;
