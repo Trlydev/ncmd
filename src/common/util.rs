@@ -1,17 +1,21 @@
 use serde::Serialize;
+#[cfg(windows)]
 use windows::core::HSTRING;
 
+#[cfg(windows)]
 pub fn from_wide(buf: &[u16]) -> String {
     let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..n])
 }
 
+#[cfg(windows)]
 pub fn copy_to_wide(dst: &mut [u16], s: &str) {
     let w: Vec<u16> = s.encode_utf16().take(dst.len().saturating_sub(1)).collect();
     dst[..w.len()].copy_from_slice(&w);
     dst[w.len()] = 0;
 }
 
+#[cfg(windows)]
 pub fn h(s: &str) -> HSTRING {
     HSTRING::from(s)
 }
@@ -121,6 +125,7 @@ impl Toggle {
     }
 }
 
+#[cfg(windows)]
 /// Before starting a process that outlives us: make our stdin/stdout/stderr non-inheritable.
 /// Otherwise the child holds e.g. an SSH session's output pipe open and whoever reads our output
 /// (ssh, the agent, a script) waits until the child exits.
@@ -138,6 +143,7 @@ pub fn stdio_not_inheritable() {
     }
 }
 
+#[cfg(windows)]
 /// Prompt on stderr and read a line without echoing it (falls back to a plain line from stdin
 /// when input is piped).
 pub fn read_password(prompt: &str) -> anyhow::Result<String> {
@@ -174,6 +180,7 @@ pub fn read_password(prompt: &str) -> anyhow::Result<String> {
     Ok(p)
 }
 
+#[cfg(windows)]
 /// Running with an elevated (administrator) token?
 pub fn is_elevated() -> bool {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -192,6 +199,7 @@ pub fn is_elevated() -> bool {
     }
 }
 
+#[cfg(windows)]
 pub fn dpi_awareness() -> String {
     use windows::Win32::UI::HiDpi::*;
     unsafe {

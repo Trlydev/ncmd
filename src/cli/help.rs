@@ -247,7 +247,13 @@ fn display_width(s: &str) -> usize {
         .sum()
 }
 
+#[cfg(unix)]
+fn enable_vt() -> bool {
+    std::env::var("TERM").is_ok_and(|t| t != "dumb")
+}
+
 /// Classic conhost needs VT processing switched on for ANSI colors (Windows Terminal has it already).
+#[cfg(windows)]
 fn enable_vt() -> bool {
     use windows::Win32::System::Console::*;
     unsafe {

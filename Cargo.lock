@@ -366,14 +366,16 @@ dependencies = [
 
 [[package]]
 name = "ncmd"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
  "embed-manifest",
+ "libc",
  "ncmd-client",
  "ncmd-proto",
  "png",
+ "rpassword",
  "serde",
  "serde_json",
  "windows",
@@ -393,16 +395,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "windows",
-]
-
-[[package]]
-name = "ncmd-linux"
-version = "0.6.0"
-dependencies = [
- "anyhow",
- "ncmd-client",
- "serde",
- "serde_json",
 ]
 
 [[package]]

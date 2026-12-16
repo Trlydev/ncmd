@@ -1,13 +1,14 @@
 [package]
 name = "ncmd"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
-description = "A modern NirCmd replacement for Windows, written in Rust"
+description = "Control Windows and Linux from the command line — a modern NirCmd, written in Rust"
 license = "MIT"
 
 [workspace]
-members = [".", "crates/proto", "crates/client", "crates/linux"]
-# plain `cargo build` builds the Windows exe (see .cargo/config.toml)
+members = [".", "crates/proto", "crates/client"]
+# plain `cargo build` builds the Windows exe (see .cargo/config.toml);
+# `cargo build --target x86_64-unknown-linux-gnu` builds the Linux one
 default-members = ["."]
 
 [dependencies]
@@ -18,9 +19,11 @@ clap = { version = "4", features = ["derive", "wrap_help"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 png = "0.17"
+
+[target.'cfg(windows)'.dependencies]
 windows-core = "0.61"
 
-[dependencies.windows]
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.61"
 features = [
     "Foundation",
@@ -70,6 +73,10 @@ features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+rpassword = "7"
 
 [build-dependencies]
 embed-manifest = "1"

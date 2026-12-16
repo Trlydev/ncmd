@@ -11,8 +11,11 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(windows)]
 use windows::Win32::System::Registry::*;
+#[cfg(windows)]
 use windows::Win32::System::SystemInformation::GetLocalTime;
+#[cfg(windows)]
 use windows::core::{PCWSTR, w};
 
 static FILE: Mutex<Option<File>> = Mutex::new(None);
@@ -27,6 +30,17 @@ pub fn path() -> PathBuf {
     if let Some(p) = std::env::var_os("NCMD_LOG_FILE") {
         return PathBuf::from(p);
     }
+    #[cfg(unix)]
+    {
+        // XDG: ~/.local/state/ncmd/ncmd.log
+        let base = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+            .unwrap_or_else(std::env::temp_dir);
+        return base.join("ncmd").join("ncmd.log");
+    }
+    #[allow(unreachable_code)]
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
@@ -59,6 +73,21 @@ pub fn init(verbose_flag: bool) {
     }));
 }
 
+#[cfg(unix)]
+fn timestamp() -> String {
+    unsafe {
+        let mut ts: libc::timespec = std::mem::zeroed();
+        libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts);
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&ts.tv_sec, &mut tm);
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+            tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, ts.tv_nsec / 1_000_000
+        )
+    }
+}
+
+#[cfg(windows)]
 fn timestamp() -> String {
     let t = unsafe { GetLocalTime() };
     format!(
@@ -97,6 +126,7 @@ macro_rules! error {
     ($($t:tt)*) => { $crate::log::write("ERROR", &format!($($t)*)) };
 }
 
+#[cfg(windows)]
 fn reg_str(name: PCWSTR) -> String {
     let mut buf = [0u16; 128];
     let mut size = (buf.len() * 2) as u32;
@@ -114,6 +144,17 @@ fn reg_str(name: PCWSTR) -> String {
     if r.is_ok() { crate::util::from_wide(&buf) } else { "?".into() }
 }
 
+#[cfg(unix)]
+pub fn os_version() -> String {
+    let pretty = std::fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=").map(|v| v.trim_matches('"').to_string())))
+        .unwrap_or_else(|| "Linux".into());
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    format!("{pretty}, kernel {}", kernel.trim())
+}
+
+#[cfg(windows)]
 pub fn os_version() -> String {
     format!(
         "{} {} build {}",

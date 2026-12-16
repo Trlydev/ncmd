@@ -183,21 +183,7 @@ pub fn list(path: &str) -> Result<Listing> {
     Ok(Listing { key: if sub.is_empty() { root.to_string() } else { format!("{root}\\{sub}") }, subkeys, values })
 }
 
-#[derive(Copy, Clone, clap::ValueEnum)]
-pub enum RegType {
-    #[value(alias = "string", alias = "reg_sz")]
-    Sz,
-    #[value(alias = "reg_expand_sz", alias = "expand_sz")]
-    Expand,
-    #[value(alias = "reg_dword", alias = "int", alias = "number")]
-    Dword,
-    #[value(alias = "reg_qword")]
-    Qword,
-    #[value(alias = "reg_multi_sz", alias = "multi_sz", alias = "list")]
-    Multi,
-    #[value(alias = "reg_binary", alias = "bin", alias = "hex")]
-    Binary,
-}
+pub use crate::cli::types::RegType;
 
 fn parse_int(s: &str) -> Result<u64> {
     let t = s.trim();

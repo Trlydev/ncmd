@@ -232,17 +232,7 @@ pub fn control(query_s: &str, a: Action, timeout_ms: u64) -> Result<String> {
     Ok(format!("{what}: {}", state_name(query(&s)?.dwCurrentState)))
 }
 
-#[derive(Copy, Clone, clap::ValueEnum)]
-pub enum Startup {
-    #[value(alias = "automatic")]
-    Auto,
-    #[value(alias = "delayed-auto")]
-    Delayed,
-    #[value(alias = "demand")]
-    Manual,
-    #[value(alias = "off")]
-    Disabled,
-}
+pub use crate::cli::types::Startup;
 
 pub fn set_startup(query_s: &str, t: Startup) -> Result<String> {
     let info = resolve(query_s)?;

@@ -125,15 +125,7 @@ pub fn kill(target: &str, tree: bool) -> Result<usize> {
     }
 }
 
-#[derive(Copy, Clone, clap::ValueEnum)]
-pub enum Priority {
-    Idle,
-    Below,
-    Normal,
-    Above,
-    High,
-    Realtime,
-}
+pub use crate::cli::types::Priority;
 
 pub fn set_priority(target: &str, p: Priority) -> Result<usize> {
     let class = match p {
@@ -173,13 +165,7 @@ pub fn wait_close(target: &str, timeout_ms: Option<u64>) -> Result<bool> {
     }
 }
 
-#[derive(Copy, Clone, clap::ValueEnum)]
-pub enum Show {
-    Normal,
-    Hidden,
-    Min,
-    Max,
-}
+pub use crate::cli::types::Show;
 
 pub struct ExecOpts<'a> {
     pub program: &'a str,

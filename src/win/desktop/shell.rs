@@ -190,19 +190,7 @@ pub fn recycle(paths: &[String]) -> Result<usize> {
 
 // ------------------------------------------------------------------ refresh
 
-#[derive(Copy, Clone, PartialEq, Eq, clap::ValueEnum)]
-pub enum Refresh {
-    /// Environment variables (new PATH etc.) for programs started from Explorer
-    Env,
-    /// Group policy
-    Policy,
-    /// Regional settings
-    Intl,
-    /// Icons and file associations
-    #[value(alias = "icons")]
-    Shell,
-    All,
-}
+pub use crate::cli::types::Refresh;
 
 fn broadcast(what: PCWSTR) {
     unsafe {

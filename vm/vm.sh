@@ -129,7 +129,7 @@ for c in sys.argv[1]:
 PY
     ;;
 test)
-    (cd "$ROOT" && cargo build --release --quiet -p ncmd-linux --target x86_64-unknown-linux-gnu)
+    (cd "$ROOT" && cargo build --release --quiet --target x86_64-unknown-linux-gnu)
     "$0" deploy >/dev/null
     vssh "attrib -r C:\\ncmd\\smoke.ps1 2>nul" || true
     # Windows PowerShell 5.1 reads BOM-less scripts as ANSI: prepend a UTF-8 BOM
@@ -176,12 +176,12 @@ test)
             vssh 'ncmd remote on --password vm-test-pass --name vmpc' >/dev/null 2>&1 || echo "FAIL  ssh: remote on"
             r "linux: discover" "$("$LX" discover | grep -c '^vmpc ')" "1"
             r "linux: login" "$("$LX" login vmpc --password vm-test-pass | cut -c1-17)" "logged in to 'vmp"
-            r "linux: run" "$("$LX" win list | grep -c 'Program Manager')" "1"
-            rc=0; "$LX" win exists nosuch-xyz >/dev/null 2>&1 || rc=$?; r "linux: exit code" "$rc" "1"
-            r "linux: stdin + unicode" "$(echo 'piped ✓' | "$LX" clip set - && "$LX" clip get)" "piped ✓"
-            r "linux: shell" "$("$LX" shell --using cmd 'echo from-linux' 2>/dev/null)" "from-linux"
-            r "linux: long command (> handshake timeout)" "$("$LX" wait 17000 >/dev/null 2>&1; echo $?)" "0"
-            rc=0; out=$(python3 -I "$ROOT/vm/root_test.py" "$LX" root 2>&1) || rc=$?
+            r "linux: run" "$("$LX" run win list | grep -c 'Program Manager')" "1"
+            rc=0; "$LX" run win exists nosuch-xyz >/dev/null 2>&1 || rc=$?; r "linux: exit code" "$rc" "1"
+            r "linux: stdin + unicode" "$(echo 'piped ✓' | "$LX" run clip set - && "$LX" run clip get)" "piped ✓"
+            r "linux: shell" "$("$LX" run shell --using cmd 'echo from-linux' 2>/dev/null)" "from-linux"
+            r "linux: long command (> handshake timeout)" "$("$LX" run wait 17000 >/dev/null 2>&1; echo $?)" "0"
+            rc=0; out=$(python3 -I "$ROOT/vm/root_test.py" "$LX" root vmpc 2>&1) || rc=$?
             r "linux: ncmd root (interactive shell)" "$rc" "0"; [[ $rc != 0 ]] && echo "$out" | grep -v "^PASS"
             # Windows ncmd.exe as a client of its own agent
             r "windows client: discover" "$(vssh 'ncmd discover' | grep -c '^vmpc ')" "1"
@@ -191,7 +191,7 @@ test)
             r "windows client: ncmd root" "$rc" "0"; [[ $rc != 0 ]] && echo "$out" | grep -v "^PASS"
             r "linux: wrong password" "$("$LX" login vmpc --password nope 2>&1 | grep -c 'wrong password')" "1"
             vssh 'ncmd remote off' >/dev/null 2>&1 || echo "FAIL  ssh: remote off"
-            rc=0; "$LX" mouse pos >/dev/null 2>&1 || rc=$?; r "linux: remote off refuses" "$rc" "1"
+            rc=0; "$LX" run mouse pos >/dev/null 2>&1 || rc=$?; r "linux: remote off refuses" "$rc" "1"
         fi
         r "service ambiguous name is explained" "$(vssh 'ncmd service status win 2>&1' | grep -c 'be more specific')" "1"
     }

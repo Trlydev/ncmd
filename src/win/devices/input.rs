@@ -220,14 +220,7 @@ pub fn type_text(text: &str, delay_ms: u64) -> Result<()> {
 
 // ---------------------------------------------------------------- mouse
 
-#[derive(Copy, Clone, PartialEq, Eq, clap::ValueEnum)]
-pub enum Button {
-    Left,
-    Right,
-    Middle,
-    X1,
-    X2,
-}
+pub use crate::cli::types::Button;
 
 fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32) -> INPUT {
     INPUT {
