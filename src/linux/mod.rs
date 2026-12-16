@@ -2,12 +2,14 @@
 pub mod audio;
 pub mod desktop;
 pub mod files;
+pub mod input;
 pub mod media;
 pub mod power;
 pub mod process;
 pub mod service;
 pub mod setup;
 pub mod sys;
+pub mod wm;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -171,6 +173,103 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
             let code = process::exec(&e.program, &e.args, e.cwd.as_deref(), e.elevate, e.wait)?;
             return Ok(code.unwrap_or(0));
         }
+        Cmd::Win(w) => return win(w, json, args),
+        Cmd::Key(k) => {
+            let mode = if k.down {
+                input::KeyMode::Down
+            } else if k.up {
+                input::KeyMode::Up
+            } else {
+                input::KeyMode::Press
+            };
+            for c in &k.combos {
+                input::parse_combo(c)?; // validate everything before creating the device
+            }
+            let mut dev = input::Device::new()?;
+            for r in 0..k.repeat.max(1) {
+                for (i, c) in k.combos.iter().enumerate() {
+                    if r > 0 || i > 0 {
+                        crate::util::sleep_ms(k.delay);
+                    }
+                    input::key_combo(&mut dev, c, mode, k.hold)?;
+                }
+            }
+        }
+        Cmd::Type { text, delay } => input::type_text(&text, delay)?,
+        Cmd::Mouse(m) => match m {
+            MouseCmd::Pos => {
+                let (x, y) = input::pos()?;
+                if json { println!("{{\"x\":{x},\"y\":{y}}}") } else { println!("{x} {y}") }
+            }
+            MouseCmd::Move { x, y } => input::move_to(x, y)?,
+            MouseCmd::MoveBy { dx, dy } => input::move_by(dx, dy)?,
+            MouseCmd::Click { button, double, at, restore } => {
+                let orig = if restore { input::pos().ok() } else { None };
+                if let Some(p) = &at {
+                    input::move_to(p[0], p[1])?;
+                    crate::util::sleep_ms(30);
+                }
+                let mut dev = input::Device::new()?;
+                input::button(&mut dev, button, input::KeyMode::Press, if double { 2 } else { 1 })?;
+                drop(dev);
+                if let Some((x, y)) = orig {
+                    input::move_to(x, y)?;
+                }
+            }
+            MouseCmd::Down { button } => input::button(&mut input::Device::new()?, button, input::KeyMode::Down, 1)?,
+            MouseCmd::Up { button } => input::button(&mut input::Device::new()?, button, input::KeyMode::Up, 1)?,
+            MouseCmd::Scroll { notches } => input::Device::new()?.wheel(notches, false)?,
+            MouseCmd::Hscroll { notches } => input::Device::new()?.wheel(notches, true)?,
+            MouseCmd::Drag { x1, y1, x2, y2, button, duration } => {
+                input::move_to(x1, y1)?;
+                let mut dev = input::Device::new()?;
+                input::button(&mut dev, button, input::KeyMode::Down, 1)?;
+                let steps = (duration / 15).max(2) as i32;
+                for i in 1..=steps {
+                    input::move_to(x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps)?;
+                    crate::util::sleep_ms(15);
+                }
+                input::button(&mut dev, button, input::KeyMode::Up, 1)?;
+            }
+        },
+        Cmd::Monitor(m) => match m {
+            MonitorCmd::Off { delay } | MonitorCmd::Low { delay } => {
+                crate::util::sleep_ms(delay);
+                wm::power(false)?
+            }
+            MonitorCmd::On => wm::power(true)?,
+            MonitorCmd::List => {
+                let l = wm::monitors()?;
+                if json {
+                    print_json(&l)
+                } else {
+                    for m in l {
+                        println!("{} {}{:<14} {}x{} @ {}Hz  pos {},{}", m.index, if m.primary { "*" } else { " " }, m.device, m.width, m.height, m.refresh_hz, m.x, m.y)
+                    }
+                }
+            }
+            MonitorCmd::Modes { monitor } => {
+                let l = wm::modes(monitor)?;
+                if json {
+                    print_json(&l)
+                } else {
+                    for m in l {
+                        println!("{}x{} @ {}Hz", m.width, m.height, m.refresh_hz)
+                    }
+                }
+            }
+            MonitorCmd::Input { .. } => bail!("monitor input switching on Linux is coming with DDC/CI support"),
+        },
+        Cmd::SetDisplay(s) => {
+            let (w, h) = match &s.resolution {
+                Some(r) => {
+                    let (a, b) = r.split_once(['x', 'X']).context("resolution must look like 1920x1080")?;
+                    (Some(a.trim().parse()?), Some(b.trim().parse()?))
+                }
+                None => (None, None),
+            };
+            wm::set_mode(s.monitor, w, h, s.hz)?;
+        }
         Cmd::Clip(c) => match c {
             ClipCmd::Get => print!("{}", desktop::clip_get()?),
             ClipCmd::Set { text } => desktop::clip_set(&if text == "-" { read_input("-")? } else { text })?,
@@ -248,7 +347,10 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
             }
         }
         Cmd::GetPixel { x, y } => {
-            let (Some(px), Some(py)) = (x, y) else { bail!("give x and y (reading the mouse position isn't ported to Linux yet)") };
+            let (px, py) = match (x, y) {
+                (Some(x), Some(y)) => (x, y),
+                _ => input::pos()?,
+            };
             let (r, g, b) = desktop::get_pixel(px, py)?;
             if json {
                 println!("{{\"x\":{px},\"y\":{py},\"r\":{r},\"g\":{g},\"b\":{b},\"hex\":\"#{r:02X}{g:02X}{b:02X}\"}}")
@@ -450,4 +552,70 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
         ),
     }
     Ok(0)
+}
+
+fn win(w: WinCmd, json: bool, args: &[String]) -> Result<i32> {
+    let pick = |t: &Target| -> Result<Vec<wm::Win>> {
+        let mut v = wm::resolve(&t.target)?;
+        if !t.all {
+            v.truncate(1);
+        }
+        Ok(v)
+    };
+    let each = |t: &Target, f: &dyn Fn(&wm::Win) -> Result<()>| -> Result<i32> {
+        for x in pick(t)? {
+            f(&x)?;
+        }
+        Ok(0)
+    };
+    match w {
+        WinCmd::List { .. } => {
+            let l = wm::windows()?;
+            if json {
+                print_json(&l)
+            } else {
+                for i in l {
+                    println!("{:<16} {:>6} {:<22} {:>5},{:<5} {:>5}x{:<5} {}", i.hwnd, i.pid, i.process, i.x, i.y, i.width, i.height, i.title)
+                }
+            }
+            Ok(0)
+        }
+        WinCmd::Info(t) => {
+            print_json(&pick(&t)?);
+            Ok(0)
+        }
+        WinCmd::Exists(t) => Ok(if wm::resolve(&t.target).is_ok() { 0 } else { 1 }),
+        WinCmd::Activate(t) => each(&t, &|x| wm::focus(x)),
+        WinCmd::Close(t) => each(&t, &|x| wm::close(x)),
+        WinCmd::Kill(t) => each(&t, &|x| process::kill_pid(x.pid)),
+        WinCmd::Min(t) | WinCmd::Hide(t) => each(&t, &|x| wm::minimize(x)),
+        WinCmd::Max(t) => each(&t, &|x| wm::maximize(x)),
+        WinCmd::Restore(t) | WinCmd::Show(t) => each(&t, &|x| wm::restore(x)),
+        WinCmd::ToggleHide(t) => each(&t, &|x| if x.minimized { wm::restore(x) } else { wm::minimize(x) }),
+        WinCmd::Flash { .. } => bail!("flashing a window isn't possible on {}", wm::name(wm::detect())),
+        WinCmd::Top { t, state } => each(&t, &|x| wm::set_topmost(x, state.apply(x.topmost))),
+        WinCmd::Opacity { t, percent } => each(&t, &|x| wm::set_opacity(x, percent)),
+        WinCmd::Move { t, x, y } => each(&t, &|w| wm::set_frame_checked(w, Some(x), Some(y), None, None)),
+        WinCmd::Resize { t, width, height } | WinCmd::ClientSize { t, width, height } => {
+            each(&t, &|w| wm::set_frame_checked(w, None, None, Some(width), Some(height)))
+        }
+        WinCmd::SetPos { t, x, y, width, height } => each(&t, &|w| wm::set_frame_checked(w, Some(x), Some(y), Some(width), Some(height))),
+        WinCmd::Center(t) => each(&t, &|x| wm::center(x)),
+        WinCmd::SetTitle { t, title } => each(&t, &|x| wm::set_title(x, &title)),
+        WinCmd::ClickButton { .. } => Err(windows_only("win click-button", args)),
+        WinCmd::SendMsg { .. } => Err(windows_only("win send-msg", args)),
+        WinCmd::PostMsg { .. } => Err(windows_only("win post-msg", args)),
+        WinCmd::Wait { t, timeout } => {
+            let start = std::time::Instant::now();
+            loop {
+                if wm::resolve(&t.target).is_ok() {
+                    return Ok(0);
+                }
+                if timeout.is_some_and(|ms| start.elapsed().as_millis() as u64 >= ms) {
+                    return Ok(1);
+                }
+                crate::util::sleep_ms(200);
+            }
+        }
+    }
 }

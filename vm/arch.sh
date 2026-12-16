@@ -35,7 +35,8 @@ target() {
 vssh() { ssh "${SSHOPTS[@]}" "$(target)" "$@"; }
 # environment of the graphical session (compositor started on tty1)
 # (newest sockets: earlier sessions leave stale ones behind)
-SESSION_ENV='export XDG_RUNTIME_DIR=/run/user/$(id -u); export WAYLAND_DISPLAY=$(cd $XDG_RUNTIME_DIR && ls -t wayland-? 2>/dev/null | head -1); export HYPRLAND_INSTANCE_SIGNATURE=$(ls -t $XDG_RUNTIME_DIR/hypr 2>/dev/null | head -1); export NIRI_SOCKET=$(ls -t $XDG_RUNTIME_DIR/niri.*.sock 2>/dev/null | head -1); export SWAYSOCK=$(ls -t $XDG_RUNTIME_DIR/sway-ipc.*.sock 2>/dev/null | head -1); export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus;'
+# Only the running compositor's variables, like a real session (earlier sessions leave stale sockets)
+SESSION_ENV='export XDG_RUNTIME_DIR=/run/user/$(id -u); export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus; case $(cat ~/.config/ncmd-session 2>/dev/null || echo hyprland) in niri) export NIRI_SOCKET=$(ls -t $XDG_RUNTIME_DIR/niri.*.sock 2>/dev/null | head -1);; sway) export SWAYSOCK=$(ls -t $XDG_RUNTIME_DIR/sway-ipc.*.sock 2>/dev/null | head -1);; *) export HYPRLAND_INSTANCE_SIGNATURE=$(ls -t $XDG_RUNTIME_DIR/hypr 2>/dev/null | head -1);; esac; export WAYLAND_DISPLAY=$(cd $XDG_RUNTIME_DIR && ls -t wayland-? 2>/dev/null | head -1);'
 
 case ${1:-} in
 create)
