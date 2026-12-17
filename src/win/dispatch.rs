@@ -141,7 +141,11 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
         }
         Cmd::Default { target: Some(t) } => return ncmd_client::cmd_default(&t),
         Cmd::Default { target: None } => return ncmd_client::cmd_hosts(),
-        Cmd::Update { what: Some(_), .. } => bail!("coming next"),
+        Cmd::Update { what: Some(w), check, yes, select, .. } => {
+            use crate::common::updates as u;
+            let scope = if w == UpdateWhat::Drivers { u::Scope::Drivers } else { u::Scope::All };
+            return u::run(scope, &u::Options { check, yes, select, json }, crate::win::updates::gather, crate::win::updates::install);
+        }
         Cmd::Update { what: None, check, force, .. } => {
             let r = update::run(check, force)?;
             if !check {

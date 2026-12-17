@@ -63,11 +63,11 @@ fn print_list(title: &str, items: &[Item]) {
     let bold = |s: &str| if color { format!("\x1b[1m{s}\x1b[0m") } else { s.to_string() };
     let dim = |s: &str| if color { format!("\x1b[2m{s}\x1b[0m") } else { s.to_string() };
     println!("{}", bold(title));
-    let w = items.iter().map(|i| i.name.chars().count()).max().unwrap_or(10).min(48);
+    let w = items.iter().map(|i| i.name.chars().count()).max().unwrap_or(10).min(64);
     let wv = items.iter().map(|i| if i.from.is_empty() { i.to.chars().count() } else { i.from.chars().count() + 4 + i.to.chars().count() }).max().unwrap_or(10).min(40);
     for (n, i) in items.iter().enumerate() {
         let ver = if i.from.is_empty() { i.to.clone() } else { format!("{} -> {}", i.from, i.to) };
-        let name: String = i.name.chars().take(48).collect();
+        let name: String = if i.name.chars().count() > 64 { i.name.chars().take(63).chain(['…']).collect() } else { i.name.clone() };
         println!("  {:>3}  {name:<w$}  {ver:<wv$}  {}", n + 1, dim(&format!("{} · {}", i.kind, i.source)));
     }
 }
@@ -75,11 +75,13 @@ fn print_list(title: &str, items: &[Item]) {
 /// The whole flow. `gather` finds the updates; `install` installs a picked subset (grouped by the
 /// caller by source) and returns a summary per line.
 pub fn run(scope: Scope, opts: &Options, gather: impl FnOnce(Scope) -> Result<(Vec<Item>, Vec<String>)>, install: impl FnOnce(&[Item]) -> Result<Vec<String>>) -> Result<i32> {
-    eprintln!("checking for {}…", if scope == Scope::Drivers { "driver and firmware updates" } else { "updates" });
+    println!("checking for {}…", if scope == Scope::Drivers { "driver and firmware updates" } else { "updates" });
     let (items, notes) = gather(scope)?;
-    for n in &notes {
-        eprintln!("note: {n}");
-    }
+    let show_notes = || {
+        for n in &notes {
+            println!("note: {n}");
+        }
+    };
     if opts.json {
         crate::util::print_json(&items);
         if opts.check {
@@ -88,10 +90,12 @@ pub fn run(scope: Scope, opts: &Options, gather: impl FnOnce(Scope) -> Result<(V
     }
     if items.is_empty() {
         println!("{}", if scope == Scope::Drivers { "drivers and firmware are up to date" } else { "everything is up to date" });
+        show_notes();
         return Ok(0);
     }
     if !opts.json {
         print_list(&format!("{} update{} available:", items.len(), if items.len() == 1 { "" } else { "s" }), &items);
+        show_notes();
     }
     if opts.check {
         return Ok(0);

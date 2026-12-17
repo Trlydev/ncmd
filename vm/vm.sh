@@ -208,6 +208,7 @@ test)
             r "unlock: not locked" "$(echo ncmd-test-vm | "$LX" run unlock 2>&1)" "the screen isn't locked"
             "$LX" run dark-mode on >/dev/null 2>&1
             r "dark mode" "$("$LX" run dark-mode 2>&1 | tr -d '\r')" "dark mode is on"
+            r "update drivers --check" "$("$LX" run update drivers --check 2>&1 | grep -cE 'up to date|available')" "1"
             "$LX" run dark-mode off >/dev/null 2>&1
             r "linux: wrong password" "$("$LX" login vmpc --password nope 2>&1 | grep -c 'wrong password')" "1"
             vssh 'ncmd remote off' >/dev/null 2>&1 || echo "FAIL  ssh: remote off"

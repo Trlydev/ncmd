@@ -77,7 +77,7 @@ const REMOTE: &str = "Remote control (other PCs, no SSH)";
 
 /// Topics in overview order, with how many examples the overview shows for each.
 const TOPICS: &[(&str, usize)] =
-    &[(AUDIO, 6), (HOTKEYS, 4), (WIN, 7), (PROC, 5), (DISP, 7), (SYS, 6), (INPUT, 5), (CLIP, 3), (UI, 5), (SCRIPT, 3), (REMOTE, 7), (SETUP, 3), (DIAG, 3)];
+    &[(AUDIO, 6), (HOTKEYS, 4), (WIN, 7), (PROC, 5), (DISP, 7), (SYS, 6), (INPUT, 5), (CLIP, 3), (UI, 5), (SCRIPT, 3), (REMOTE, 7), (SETUP, 4), (DIAG, 3)];
 
 #[rustfmt::skip]
 static EXAMPLES: &[Ex] = &[
@@ -238,7 +238,10 @@ static EXAMPLES: &[Ex] = &[
     ex(SETUP, "install", "put ncmd on PATH; makes it work over SSH too (no prompts)"),
     ex(SETUP, "uninstall", "remove everything install set up"),
     ex(SETUP, "agent status", "is the desktop agent (used by SSH sessions) running?"),
-    ex(SETUP, "update", "update to the latest release (checksum-verified)"),
+    ex(SETUP, "update", "update ncmd to the latest release (checksum-verified)"),
+    ex(SETUP, "update drivers", "driver / firmware / kernel updates: pick from a numbered list (0 = all)"),
+    ex(SETUP, "update all", "everything: system packages or Windows Update, apps, firmware, ncmd"),
+    ex(SETUP, "@all update all --yes", "update every PC you're logged in to"),
     ex(SETUP, "agent start", "start the agent now (it normally starts at logon)"),
     ex(SETUP, "agent autostart off", "don't start the agent at logon (on turns it back on)"),
     ex(SETUP, "agent service on", "Windows: the service behind `unlock` (and `admin` with --allow-admin); elevated"),

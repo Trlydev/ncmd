@@ -62,6 +62,8 @@ chk "file: time" 0 '2026-01-02' R 'touch ft.txt && $N file time ft.txt --modifie
 chk "image: convert" 0 'JPEG image data' R '$N image convert s1.png s1.jpg --width 200 && file s1.jpg'
 chk "recycle: to trash" 0 'moved 1' R 'echo x > trash-me.txt && $N recycle trash-me.txt'
 chk "shortcut: .desktop" 0 'Exec=' R '$N shortcut /usr/bin/foot /tmp && cat /tmp/foot.desktop'
+chk "update drivers --check" 0 'up to date|available' R '$N update drivers --check'
+chk "update: bad selection" 1 'outside' R '$N update all --select 999'
 chk "help: windows-only section" 0 'WINDOWS ONLY' R 'NO_COLOR=1 $N help'
 chk "reg: windows hint" 1 'is a Windows command.*ncmd @<pc> reg' R '$N reg get "HKCU\\Software" x'
 chk "screensaver: hint" 1 'Windows command.*ncmd lock' R '$N screensaver'

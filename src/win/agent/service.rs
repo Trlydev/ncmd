@@ -78,6 +78,29 @@ pub fn unlock(password: String) -> Result<i32> {
     call(&Req { op: "unlock".into(), password: Some(password), ..Default::default() })
 }
 
+/// Windows Update installs through the service (SYSTEM): returns its summary line.
+pub fn install_updates(ids: Vec<String>) -> Result<String> {
+    let mut p = connect()?;
+    let mut line = serde_json::to_vec(&Req { op: "updates".into(), args: ids, ..Default::default() })?;
+    line.push(b'\n');
+    p.write_all(&line)?;
+    let (mut out, mut err) = (String::new(), String::new());
+    loop {
+        let (k, d) = crate::common::agentio::read_frame(&mut p).context("the service closed the connection")?;
+        match k {
+            1 => out.push_str(&String::from_utf8_lossy(&d)),
+            2 => err.push_str(&String::from_utf8_lossy(&d)),
+            3 if d.len() == 4 => {
+                if i32::from_le_bytes([d[0], d[1], d[2], d[3]]) == 0 {
+                    return Ok(out.trim().to_string());
+                }
+                bail!("{}", err.trim().trim_start_matches("ncmd: "));
+            }
+            _ => bail!("bad answer from the service"),
+        }
+    }
+}
+
 pub fn admin(args: Vec<String>) -> Result<i32> {
     let stdin = if args.iter().any(|a| a == "-") && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         let mut s = String::new();
@@ -411,6 +434,13 @@ fn handle(conn: File) -> Result<()> {
                     Err(e) => Err(e),
                 }
             }
+        }
+        // installing official Windows updates is harmless for any signed-in user to ask for
+        "updates" => {
+            info!("service: installing {} Windows update(s) for {caller}", req.args.len());
+            // request threads have no COM apartment yet
+            let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+            crate::win::updates::install_ids_here(&req.args)
         }
         "ping" => Ok("ok".into()),
         other => Err(anyhow::anyhow!("unknown request '{other}'")),

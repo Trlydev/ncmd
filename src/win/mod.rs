@@ -5,3 +5,4 @@ pub mod devices;
 pub mod dispatch;
 pub mod system;
 pub mod update;
+pub mod updates;
