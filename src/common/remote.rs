@@ -29,8 +29,29 @@ struct Config {
     key: Option<String>,
 }
 
+/// The Windows service (SYSTEM) reads the owner's settings instead of its own.
+static CONFIG_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn use_config(p: PathBuf) {
+    let _ = CONFIG_OVERRIDE.set(p);
+}
+
+pub fn config_path() -> Result<PathBuf> {
+    path()
+}
+
 fn path() -> Result<PathBuf> {
+    if let Some(p) = CONFIG_OVERRIDE.get() {
+        return Ok(p.clone());
+    }
     Ok(ncmd_client::config_dir()?.join("remote.json"))
+}
+
+/// Restricted serving (the Windows service while nobody is signed in): only these commands.
+pub struct Gate {
+    pub allow: &'static [&'static str],
+    pub why: &'static str,
+    pub exe: PathBuf,
 }
 
 fn load() -> Config {
@@ -413,21 +434,32 @@ fn note_failure(ip: IpAddr) {
 
 /// Called by the agent at start: listen on the LAN if remote control is enabled.
 pub fn start_listeners() {
+    start_listeners_until(Arc::new(AtomicBool::new(false)), None);
+}
+
+/// Listen until `stop` is set; with a `gate`, only some commands are served. False if remote
+/// control is off (nothing started).
+pub fn start_listeners_until(stop: Arc<AtomicBool>, gate: Option<Arc<Gate>>) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
     let c = load();
     if !c.enabled {
-        return;
+        return false;
     }
     let me = Arc::new(identity(&c));
     if me.password.is_none() && me.key.is_none() {
         warn!("remote: enabled but no password or key could be read; not listening");
-        return;
+        return false;
     }
     let ann = serde_json::to_vec(&me.announce(proto::TCP_PORT)).unwrap_or_default();
+    let stop1 = stop.clone();
     std::thread::spawn(move || match retry_bind(|| UdpSocket::bind(("0.0.0.0", proto::UDP_PORT))) {
         Ok(sock) => {
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
             let mut buf = [0u8; 64];
-            while let Ok((n, from)) = sock.recv_from(&mut buf) {
-                if &buf[..n] == proto::DISCOVER {
+            while !stop1.load(Relaxed) {
+                if let Ok((n, from)) = sock.recv_from(&mut buf)
+                    && &buf[..n] == proto::DISCOVER
+                {
                     debug!("remote: discovery from {from}");
                     let _ = sock.send_to(&ann, from);
                 }
@@ -444,25 +476,35 @@ pub fn start_listeners() {
                 return;
             }
         };
-        info!("remote: listening on port {} as '{}'", proto::TCP_PORT, me2.name);
-        for s in l.incoming().flatten() {
-            let me = me2.clone();
-            std::thread::spawn(move || {
-                let ip = s.peer_addr().map(|a| a.ip()).unwrap_or(IpAddr::from([0, 0, 0, 0]));
-                if let Err(e) = serve_conn(s, &me, ip) {
-                    warn!("remote: {ip}: {e:#}");
+        let _ = l.set_nonblocking(true);
+        info!("remote: listening on port {} as '{}'{}", proto::TCP_PORT, me2.name, if gate.is_some() { " (nobody signed in: sign-in and power commands only)" } else { "" });
+        while !stop.load(Relaxed) {
+            match l.accept() {
+                Ok((s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let (me, gate) = (me2.clone(), gate.clone());
+                    std::thread::spawn(move || {
+                        let ip = s.peer_addr().map(|a| a.ip()).unwrap_or(IpAddr::from([0, 0, 0, 0]));
+                        if let Err(e) = serve_conn(s, &me, ip, gate.as_deref()) {
+                            warn!("remote: {ip}: {e:#}");
+                        }
+                    });
                 }
-            });
+                Err(_) => std::thread::sleep(Duration::from_millis(150)),
+            }
         }
+        info!("remote: stopped listening");
     });
+    true
 }
 
-/// During an agent restart the old agent holds the ports for a moment longer: retry for 5 s.
+/// During an agent restart the old agent holds the ports for a moment longer: retry for a while.
 fn retry_bind<T>(f: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
     let mut tries = 0;
     loop {
         match f() {
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tries < 50 => {
+            // 15 s: also covers the Windows service handing the port over at sign-in
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tries < 150 => {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -471,7 +513,7 @@ fn retry_bind<T>(f: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
     }
 }
 
-fn serve_conn(s: TcpStream, me: &proto::ServerIdentity, ip: IpAddr) -> Result<()> {
+fn serve_conn(s: TcpStream, me: &proto::ServerIdentity, ip: IpAddr, gate: Option<&Gate>) -> Result<()> {
     if locked_out(ip) {
         warn!("remote: {ip} is locked out after repeated failed logins");
         return Ok(());
@@ -496,6 +538,21 @@ fn serve_conn(s: TcpStream, me: &proto::ServerIdentity, ip: IpAddr) -> Result<()
     // (on Windows each socket handle keeps its own timeout)
     s.set_read_timeout(None)?;
     rx.get_ref().set_read_timeout(None)?;
+    if let Some(g) = gate {
+        let cmd = req.args.iter().find(|a| !a.starts_with('-')).map(String::as_str).unwrap_or("");
+        if req.xfer.is_some() || req.pty.is_some() || !g.allow.contains(&cmd) {
+            let mut tx = tx;
+            tx.frame(proto::REFUSED, g.why.as_bytes())?;
+            return Ok(());
+        }
+        info!("remote: {ip} runs {:?} (nobody signed in)", req.args);
+        let gone = Arc::new(AtomicBool::new(false));
+        let sink: crate::agent::Sink = Arc::new(Mutex::new(NetSink(tx)));
+        if let Some(code) = crate::agent::run_command(&g.exe, &req.args, None, req.stdin, sink.clone(), gone)? {
+            sink.lock().unwrap().frame(proto::EXIT, &code.to_le_bytes())?;
+        }
+        return Ok(());
+    }
     if let Some(x) = req.xfer {
         info!("remote: {ip} transfers files ({})", match &x {
             proto::Xfer::Upload { dest, .. } => format!("to '{dest}'"),

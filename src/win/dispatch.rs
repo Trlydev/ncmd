@@ -73,6 +73,7 @@ fn needs_desktop(c: &Cmd) -> bool {
     matches!(
         c,
         Cmd::Win(_)
+            | Cmd::Logoff { .. }
             | Cmd::Bluetooth { .. }
             | Cmd::DarkMode { .. }
             | Cmd::Wallpaper { .. }
@@ -113,10 +114,16 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
     }
     match cmd {
         Cmd::Install { system, user, no_agent, agent_only } => {
-            install::install(system || (!user && util::is_elevated()), no_agent, agent_only)?
+            install::install(system || (!user && util::is_elevated()), no_agent, agent_only)?;
+            agent::service::refresh();
         }
         Cmd::Uninstall { agent_only: true, .. } => install::uninstall_agent()?,
-        Cmd::Uninstall { agent_only: false, .. } => install::uninstall()?,
+        Cmd::Uninstall { agent_only: false, .. } => {
+            install::uninstall()?;
+            if util::is_elevated() {
+                let _ = agent::service::disable().map(|m| println!("{m}"));
+            }
+        }
         Cmd::Run { .. } => bail!("`ncmd run` is handled before parsing"),
         Cmd::Discover => return ncmd_client::cmd_discover(),
         Cmd::Login { target, key, password } => {
@@ -137,7 +144,13 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
         }
         Cmd::Default { target: Some(t) } => return ncmd_client::cmd_default(&t),
         Cmd::Default { target: None } => return ncmd_client::cmd_hosts(),
-        Cmd::Update { check, force } => return update::run(check, force),
+        Cmd::Update { check, force } => {
+            let r = update::run(check, force)?;
+            if !check {
+                agent::service::refresh();
+            }
+            return Ok(r);
+        }
         Cmd::Root { target } => return ncmd_client::root(target.as_deref()),
         Cmd::Send { mut items, overwrite } => {
             let target = items.pop().unwrap_or_default();

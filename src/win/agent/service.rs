@@ -150,8 +150,18 @@ pub fn enable(allow_admin_cmds: bool) -> Result<String> {
         stop_and_wait(&s);
     }
     std::fs::create_dir_all(&dir)?;
+    // leftovers from earlier updates
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("old-")) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
     let me = std::env::current_exe()?;
     if me.canonicalize().ok() != exe.canonicalize().ok() {
+        // the stopped service's process may still hold its exe for a moment: move it aside
+        if exe.exists() && std::fs::remove_file(&exe).is_err() {
+            std::fs::rename(&exe, dir.join(format!("old-{}.exe", std::process::id()))).with_context(|| format!("replace {}", exe.display()))?;
+        }
         std::fs::copy(&me, &exe).with_context(|| format!("copy to {}", exe.display()))?;
     }
     let cmd = format!("\"{}\" agent service-run", exe.display());
@@ -187,6 +197,10 @@ pub fn enable(allow_admin_cmds: bool) -> Result<String> {
         let _ = ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_DESCRIPTION, Some(&mut d as *mut _ as *const c_void));
     }
     crate::reg::set(PREFS, "AllowAdmin", &[if allow_admin_cmds { "1" } else { "0" }.to_string()], crate::cli::types::RegType::Dword)?;
+    // whose remote-control settings to use while nobody is signed in, and who signs in then
+    let owner = format!("{}\\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default());
+    crate::reg::set(PREFS, "Owner", std::slice::from_ref(&owner), crate::cli::types::RegType::Sz)?;
+    crate::reg::set(PREFS, "OwnerRemoteConfig", &[crate::common::remote::config_path()?.display().to_string()], crate::cli::types::RegType::Sz)?;
     unsafe { StartServiceW(svc.0, None) }.context("start the service")?;
     for _ in 0..50 {
         if connect().is_ok() {
@@ -195,10 +209,25 @@ pub fn enable(allow_admin_cmds: bool) -> Result<String> {
         crate::util::sleep_ms(100);
     }
     Ok(format!(
-        "ncmd service running ({})\n  ncmd unlock works now{}",
+        "ncmd service running ({})\n  ncmd unlock works now; while nobody is signed in, other PCs can still sign in ({owner}) and use power commands{}",
         exe.display(),
         if allow_admin_cmds { "; ncmd admin <command> runs commands elevated without a prompt" } else { " (ncmd admin is off; --allow-admin turns it on)" }
     ))
+}
+
+/// After `ncmd install` / `update`: give an installed service the new version (elevated only).
+pub fn refresh() {
+    if state().is_none() {
+        return;
+    }
+    if !crate::util::is_elevated() {
+        println!("service     still the previous version — run `ncmd agent service on` elevated to update it");
+        return;
+    }
+    match enable(allow_admin()) {
+        Ok(_) => println!("service     updated"),
+        Err(e) => println!("service     not updated: {e:#}"),
+    }
 }
 
 pub fn disable() -> Result<String> {
@@ -209,7 +238,9 @@ pub fn disable() -> Result<String> {
     stop_and_wait(&s);
     unsafe { DeleteService(s.0) }.context("remove the service")?;
     drop(s);
-    let _ = crate::reg::delete_value(PREFS, "AllowAdmin");
+    for v in ["AllowAdmin", "Owner", "OwnerRemoteConfig"] {
+        let _ = crate::reg::delete_value(PREFS, v);
+    }
     let _ = std::fs::remove_dir_all(service_dir());
     Ok("ncmd service removed".into())
 }
@@ -270,7 +301,52 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
+fn reg_str(name: &str) -> Option<String> {
+    crate::reg::get(PREFS, name).ok().and_then(|v| v.data.as_str().map(str::to_string)).filter(|s| !s.is_empty())
+}
+
+/// While nobody is signed in to the screen, answer remote control ourselves (sign-in and power
+/// commands only); hand the port back to the user's agent as soon as someone signs in.
+fn idle_listener() {
+    use std::sync::Arc;
+    let Some(cfg) = reg_str("OwnerRemoteConfig") else { return };
+    crate::common::remote::use_config(PathBuf::from(cfg));
+    let Ok(exe) = std::env::current_exe() else { return };
+    let gate = Arc::new(crate::common::remote::Gate {
+        allow: &["unlock", "shutdown", "reboot", "sleep", "hibernate", "abort-shutdown"],
+        why: "nobody is signed in on that PC right now — `unlock` signs in; shutdown, reboot, sleep, hibernate and abort-shutdown work too",
+        exe,
+    });
+    let mut active: Option<Arc<AtomicBool>> = None;
+    while !STOP.load(Relaxed) {
+        let nobody = crate::agent::session_user(unsafe { WTSGetActiveConsoleSessionId() }).is_none();
+        match (nobody, &active) {
+            (true, None) => {
+                let busy = std::net::TcpStream::connect_timeout(&(std::net::Ipv4Addr::LOCALHOST, ncmd_proto::TCP_PORT).into(), std::time::Duration::from_millis(300)).is_ok();
+                if !busy {
+                    let stop = Arc::new(AtomicBool::new(false));
+                    if crate::common::remote::start_listeners_until(stop.clone(), Some(gate.clone())) {
+                        info!("service: nobody signed in — answering remote control");
+                        active = Some(stop);
+                    }
+                }
+            }
+            (false, Some(st)) => {
+                info!("service: someone signed in — leaving remote control to their agent");
+                st.store(true, Relaxed);
+                active = None;
+            }
+            _ => {}
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    if let Some(st) = active {
+        st.store(true, Relaxed);
+    }
+}
+
 fn serve() -> Result<()> {
+    std::thread::spawn(idle_listener);
     // any signed-in user may connect; each request is checked against the caller's identity
     let mut sd = PSECURITY_DESCRIPTOR::default();
     unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(&h("D:P(A;;GRGW;;;AU)(A;;GA;;;SY)(A;;GA;;;BA)"), SDDL_REVISION_1, &mut sd, None)? };
@@ -375,13 +451,20 @@ fn session_locked(session: u32) -> Option<bool> {
 
 static FAILS: std::sync::Mutex<Vec<std::time::Instant>> = std::sync::Mutex::new(Vec::new());
 
+const SYSTEM_SID: &str = "S-1-5-18";
+
 fn unlock_for(caller: &str, password: &str) -> Result<String> {
     let session = unsafe { WTSGetActiveConsoleSessionId() };
-    let account = crate::agent::session_user(session).context("nobody is signed in on this PC's screen")?;
-    if crate::agent::account_sid(&account).as_deref() != Some(caller) {
+    // nobody signed in: only our own remote listener (SYSTEM) may sign the owner in
+    let (account, signin) = match crate::agent::session_user(session) {
+        Some(a) => (a, false),
+        None if caller == SYSTEM_SID => (reg_str("Owner").context("the service doesn't know whose account to sign in to (run `ncmd agent service on` again)")?, true),
+        None => bail!("nobody is signed in on this PC's screen"),
+    };
+    if !signin && crate::agent::account_sid(&account).as_deref() != Some(caller) {
         bail!("only {account} can unlock their own session");
     }
-    if session_locked(session) == Some(false) {
+    if !signin && session_locked(session) == Some(false) {
         return Ok("the screen isn't locked".into());
     }
     {
@@ -412,6 +495,16 @@ fn unlock_for(caller: &str, password: &str) -> Result<String> {
         }
     }
     type_on_signin_screen(session, password)?;
+    if signin {
+        for _ in 0..300 {
+            if crate::agent::session_user(unsafe { WTSGetActiveConsoleSessionId() }).is_some() {
+                info!("service: signed in {account}");
+                return Ok(format!("signed in as {account}"));
+            }
+            crate::util::sleep_ms(100);
+        }
+        bail!("typed the password on the sign-in screen, but nobody signed in — is {account} the selected account there?");
+    }
     for _ in 0..80 {
         if session_locked(session) == Some(false) {
             info!("service: session {session} unlocked");
