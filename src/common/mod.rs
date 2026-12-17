@@ -4,6 +4,7 @@ pub mod log;
 #[cfg(windows)]
 pub mod com;
 pub mod agentio;
+pub mod clipsync;
 pub mod monitor_input;
 pub mod remote;
 pub mod util;

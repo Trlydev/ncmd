@@ -161,6 +161,7 @@ pub fn serve(logon: bool) -> Result<()> {
     }
     hotkey::start();
     remote::start_listeners();
+    crate::common::clipsync::start();
     for s in l.incoming() {
         let Ok(s) = s else { continue };
         match peer(&s) {

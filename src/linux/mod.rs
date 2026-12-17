@@ -47,6 +47,10 @@ fn windows_only(name: &str, args: &[String]) -> anyhow::Error {
 /// Commands that need the graphical session (or, for power, its polkit rights). From SSH they go
 /// to the agent in the desktop session.
 fn needs_desktop(cmd: &Cmd) -> bool {
+    // only changes a setting and restarts the agent (relaying it would cut its own connection)
+    if let Cmd::Clip(ClipCmd::Sync { .. }) = cmd {
+        return false;
+    }
     matches!(
         cmd,
         Cmd::Win(_)
@@ -344,7 +348,23 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
             wm::set_mode(s.monitor, w, h, s.hz)?;
         }
         Cmd::Clip(c) => match c {
-            ClipCmd::Get => print!("{}", desktop::clip_get()?),
+            ClipCmd::Get { from: None } => print!("{}", desktop::clip_get()?),
+            ClipCmd::Get { from: Some(pc) } => eprintln!("{}", crate::common::clipsync::fetch(&pc)?),
+            ClipCmd::Send { to } => eprintln!("{}", crate::common::clipsync::send(&to)?),
+            ClipCmd::Watch => crate::common::clipsync::watch()?,
+            ClipCmd::Sync { pc: None, .. } => {
+                let l = crate::common::clipsync::list();
+                if l.is_empty() {
+                    println!("clipboard sync is off — `ncmd clip sync @<pc> on` keeps text in sync with another PC");
+                } else {
+                    println!("clipboard in sync with: {}", l.join(", "));
+                }
+            }
+            ClipCmd::Sync { pc: Some(pc), state } => {
+                let on = state.is_none_or(|s| s == crate::util::OnOff::On);
+                println!("{}", crate::common::clipsync::set(&pc, on)?);
+                println!("{}", crate::common::remote::reload_agent());
+            }
             ClipCmd::Set { text } => desktop::clip_set(&if text == "-" { read_input("-")? } else { text })?,
             ClipCmd::FromFile { path } => desktop::clip_set(&read_input(&path)?)?,
             ClipCmd::ToFile { path } => std::fs::write(&path, desktop::clip_get()?)?,

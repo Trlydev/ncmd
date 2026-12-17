@@ -77,7 +77,7 @@ const REMOTE: &str = "Remote control (other PCs, no SSH)";
 
 /// Topics in overview order, with how many examples the overview shows for each.
 const TOPICS: &[(&str, usize)] =
-    &[(AUDIO, 6), (HOTKEYS, 4), (WIN, 7), (PROC, 5), (DISP, 7), (SYS, 6), (INPUT, 5), (CLIP, 2), (UI, 5), (SCRIPT, 3), (REMOTE, 7), (SETUP, 3), (DIAG, 3)];
+    &[(AUDIO, 6), (HOTKEYS, 4), (WIN, 7), (PROC, 5), (DISP, 7), (SYS, 6), (INPUT, 5), (CLIP, 3), (UI, 5), (SCRIPT, 3), (REMOTE, 7), (SETUP, 3), (DIAG, 3)];
 
 #[rustfmt::skip]
 static EXAMPLES: &[Ex] = &[
@@ -190,6 +190,9 @@ static EXAMPLES: &[Ex] = &[
     ex(CLIP, "clip from-file notes.txt", "copy a file's text to the clipboard"),
     ex(CLIP, "clip to-file out.txt", "save the clipboard text to a file"),
     ex(CLIP, "clip clear", "empty the clipboard"),
+    ex(CLIP, "clip send @gamingpc", "put this PC's clipboard text on another PC"),
+    ex(CLIP, "clip get @gamingpc", "copy another PC's clipboard into this one"),
+    ex(CLIP, "clip sync @gamingpc on", "keep the clipboard in sync with another PC, both ways"),
 
     nx(UI, "msgbox \"Done!\"", "show a message (exit code = button clicked)", &["infobox", "infoboxtop"], "Add --buttons yesno, --icon warning, --topmost."),
     nx(UI, "confirm \"Shut down?\" -- shutdown", "ask first, run the command after -- on Yes", &["qbox", "qboxcom", "qboxtop", "qboxcomtop"], ""),

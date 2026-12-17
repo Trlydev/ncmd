@@ -66,6 +66,10 @@ pub fn run_args(args: &[String], json: bool) -> Result<i32> {
 
 /// Commands that only work with an interactive desktop; from SSH they are relayed to the agent.
 fn needs_desktop(c: &Cmd) -> bool {
+    // only changes a setting and restarts the agent (relaying it would cut its own connection)
+    if let Cmd::Clip(ClipCmd::Sync { .. }) = c {
+        return false;
+    }
     matches!(
         c,
         Cmd::Win(_)
@@ -636,7 +640,23 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
         },
 
         Cmd::Clip(c) => match c {
-            ClipCmd::Get => print!("{}", misc::clip_get()?),
+            ClipCmd::Get { from: None } => print!("{}", misc::clip_get()?),
+            ClipCmd::Get { from: Some(pc) } => eprintln!("{}", crate::common::clipsync::fetch(&pc)?),
+            ClipCmd::Send { to } => eprintln!("{}", crate::common::clipsync::send(&to)?),
+            ClipCmd::Watch => crate::common::clipsync::watch()?,
+            ClipCmd::Sync { pc: None, .. } => {
+                let l = crate::common::clipsync::list();
+                if l.is_empty() {
+                    println!("clipboard sync is off — `ncmd clip sync @<pc> on` keeps text in sync with another PC");
+                } else {
+                    println!("clipboard in sync with: {}", l.join(", "));
+                }
+            }
+            ClipCmd::Sync { pc: Some(pc), state } => {
+                let on = state.is_none_or(|s| s == crate::util::OnOff::On);
+                println!("{}", crate::common::clipsync::set(&pc, on)?);
+                println!("{}", crate::common::remote::reload_agent());
+            }
             ClipCmd::Set { text } => misc::clip_set(&if text == "-" { read_input("-")? } else { text })?,
             ClipCmd::FromFile { path } => misc::clip_set(&read_input(&path)?)?,
             ClipCmd::ToFile { path } => std::fs::write(&path, misc::clip_get()?)?,

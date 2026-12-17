@@ -228,7 +228,7 @@ fn read_secret(prompt: &str) -> Result<String> {
 }
 
 /// Apply changed settings: the agent restarts so its listeners pick them up.
-fn reload_agent() -> String {
+pub fn reload_agent() -> String {
     #[cfg(windows)]
     let exe = crate::install::stable_path(&crate::install::installed_exe().map_or_else(|| std::env::current_exe().unwrap_or_default(), |p| p));
     #[cfg(unix)]

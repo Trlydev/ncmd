@@ -158,6 +158,7 @@ pub fn serve(logon: bool) -> Result<()> {
     info!("agent: listening on {} (session {session})", pipe_name(session));
     crate::hotkey::start_thread();
     crate::agent::remote::start_listeners();
+    crate::common::clipsync::start();
     crate::install::broadcast_env_change();
     let mut first = true;
     let mut retries = 0;

@@ -352,8 +352,29 @@ pub fn run_all(args: Vec<String>) -> Result<i32> {
     Ok(worst)
 }
 
+/// Run a long command on a PC and hand each line of its output to `f` until it ends.
+pub fn stream_lines(target: &str, args: Vec<String>, f: &mut dyn FnMut(&str)) -> Result<()> {
+    let (_, mut rx, _tx) = session(Some(target), &proto::Request { args, ..Default::default() })?;
+    let mut buf = Vec::new();
+    loop {
+        let fr = rx.recv()?;
+        match fr.first() {
+            Some(&proto::OUT) => {
+                buf.extend_from_slice(&fr[1..]);
+                while let Some(i) = buf.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=i).collect();
+                    f(String::from_utf8_lossy(&line).trim_end());
+                }
+            }
+            Some(&proto::EXIT) => return Ok(()),
+            Some(&proto::REFUSED) => bail!("{}", String::from_utf8_lossy(&fr[1..])),
+            _ => {}
+        }
+    }
+}
+
 /// Run a command on one PC and collect (exit code, stdout, stderr).
-fn collect(target: &str, args: Vec<String>, stdin: Option<String>) -> Result<(i32, Vec<u8>, Vec<u8>)> {
+pub fn collect(target: &str, args: Vec<String>, stdin: Option<String>) -> Result<(i32, Vec<u8>, Vec<u8>)> {
     let (_, mut rx, _tx) = session(Some(target), &proto::Request { args, stdin, ..Default::default() })?;
     let (mut out, mut err) = (Vec::new(), Vec::new());
     loop {

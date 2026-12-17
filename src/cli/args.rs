@@ -1092,8 +1092,23 @@ pub enum LogCmd {
 
 #[derive(Subcommand)]
 pub enum ClipCmd {
-    /// Print clipboard text
-    Get,
+    /// Print clipboard text; `clip get @pc` copies that PC's clipboard into this one
+    Get {
+        /// Another PC (@pc)
+        from: Option<String>,
+    },
+    /// Put this PC's clipboard text on another PC: `ncmd clip send @gamingpc`
+    Send { to: String },
+    /// Keep the clipboard in sync with another PC, both ways: `ncmd clip sync @gamingpc on`
+    /// (no arguments: list)
+    Sync {
+        pc: Option<String>,
+        #[arg(value_enum)]
+        state: Option<crate::util::OnOff>,
+    },
+    /// (internal) print each new clipboard text as a JSON line
+    #[command(hide = true)]
+    Watch,
     /// Set clipboard text (`-` reads stdin)
     Set { text: String },
     /// Copy a text file's contents to the clipboard
