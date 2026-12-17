@@ -112,6 +112,17 @@ pub enum Cmd {
         #[arg(long)]
         wait: bool,
     },
+    /// Workspaces (Linux): list; `ncmd workspace 3` switches; `--move active` sends a window there
+    Workspace {
+        /// Workspace to switch to (number or name); none = list
+        name: Option<String>,
+        /// Move this window there instead (selector, e.g. active)
+        #[arg(long = "move", value_name = "WINDOW")]
+        window: Option<String>,
+        /// With --move: go along with the window
+        #[arg(long, requires = "window")]
+        follow: bool,
+    },
     /// Interactive shell on another PC, like SSH: `ncmd root gamingpc` (or `ncmd @gamingpc root`)
     Root {
         /// PC you logged in to (default: your default PC)
@@ -756,6 +767,20 @@ pub enum WinCmd {
         t: Target,
         #[arg(long, default_value_t = 5)]
         count: u32,
+    },
+    /// Floating (free-moving) instead of tiled: on/off/toggle (Linux tiling desktops)
+    Float {
+        #[command(flatten)]
+        t: Target,
+        #[arg(value_enum, default_value = "toggle")]
+        state: Toggle,
+    },
+    /// Show on every workspace: on/off/toggle (Linux)
+    Pin {
+        #[command(flatten)]
+        t: Target,
+        #[arg(value_enum, default_value = "toggle")]
+        state: Toggle,
     },
     /// Always-on-top on/off/toggle
     Top {

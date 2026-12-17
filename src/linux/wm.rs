@@ -785,6 +785,169 @@ pub fn set_mode(index: Option<usize>, width: Option<u32>, height: Option<u32>, h
     Ok(())
 }
 
+// ------------------------------------------------------------------ floating / pinned / workspaces
+
+/// Floating (free-moving) instead of tiled.
+pub fn set_floating(w: &Win, on: bool) -> Result<()> {
+    if w.floating == on {
+        return Ok(());
+    }
+    let act = if on { "enable" } else { "disable" };
+    match detect() {
+        Wm::Hyprland => hypr(&format!("hl.dsp.window.float({{{}, action=\"{act}\"}})", hw(w)), &format!("{} address:{}", if on { "setfloating" } else { "settiled" }, w.hwnd)),
+        Wm::Niri => niri(&[if on { "move-window-to-floating" } else { "move-window-to-tiling" }, "--id", &w.hwnd]),
+        Wm::Sway => sw(w, &format!("floating {act}")),
+        Wm::X11 => Err(anyhow::anyhow!("X11 windows always float (there is no tiling to leave)")),
+        Wm::Other => Err(not_here("floating windows")),
+    }
+}
+
+/// Show on every workspace.
+pub fn set_pinned(w: &Win, on: bool) -> Result<()> {
+    match detect() {
+        Wm::Hyprland => {
+            if w.topmost == on {
+                return Ok(());
+            }
+            ensure_floating(w)?;
+            hypr(&format!("hl.dsp.window.pin({{{}}})", hw(w)), &format!("pin address:{}", w.hwnd))
+        }
+        Wm::Sway => {
+            ensure_floating(w)?;
+            sw(w, if on { "sticky enable" } else { "sticky disable" })
+        }
+        Wm::X11 => wmctrl(&["-ir", &w.hwnd, "-b", if on { "add,sticky" } else { "remove,sticky" }]),
+        Wm::Niri => Err(anyhow::anyhow!("niri has no windows on every workspace (each monitor scrolls its own)")),
+        Wm::Other => Err(not_here("pinning windows")),
+    }
+}
+
+#[derive(Serialize, Clone)]
+pub struct Workspace {
+    pub name: String,
+    pub monitor: String,
+    pub windows: usize,
+    pub active: bool,
+}
+
+pub fn workspaces() -> Result<Vec<Workspace>> {
+    let mut v: Vec<Workspace> = match detect() {
+        Wm::Hyprland => {
+            let active = sys::json("hyprctl", &["activeworkspace", "-j"])?["id"].as_i64();
+            sys::json("hyprctl", &["workspaces", "-j"])?
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .filter(|w| w["id"].as_i64().unwrap_or(0) > 0) // not special: workspaces
+                .map(|w| Workspace {
+                    name: w["name"].as_str().unwrap_or_default().to_string(),
+                    monitor: w["monitor"].as_str().unwrap_or_default().to_string(),
+                    windows: w["windows"].as_u64().unwrap_or(0) as usize,
+                    active: w["id"].as_i64() == active,
+                })
+                .collect()
+        }
+        Wm::Niri => {
+            let wins = sys::json("niri", &["msg", "-j", "windows"])?;
+            let ws = sys::json("niri", &["msg", "-j", "workspaces"])?;
+            ws.as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|w| Workspace {
+                    name: w["name"].as_str().map(str::to_string).unwrap_or_else(|| w["idx"].to_string()),
+                    monitor: w["output"].as_str().unwrap_or_default().to_string(),
+                    windows: wins.as_array().map_or(0, |a| a.iter().filter(|x| x["workspace_id"] == w["id"]).count()),
+                    active: w["is_focused"].as_bool() == Some(true),
+                })
+                .collect()
+        }
+        Wm::Sway => {
+            let tree = sys::json("swaymsg", &["-t", "get_tree", "-r"])?;
+            fn count(n: &Value) -> usize {
+                let own = usize::from(n["pid"].as_u64().is_some() && n["type"] == "con" || n["type"] == "floating_con");
+                own + n["nodes"].as_array().into_iter().flatten().chain(n["floating_nodes"].as_array().into_iter().flatten()).map(count).sum::<usize>()
+            }
+            let mut counts = std::collections::HashMap::new();
+            fn find(n: &Value, counts: &mut std::collections::HashMap<String, usize>) {
+                if n["type"] == "workspace" {
+                    counts.insert(n["name"].as_str().unwrap_or_default().to_string(), n["nodes"].as_array().into_iter().flatten().chain(n["floating_nodes"].as_array().into_iter().flatten()).map(count).sum());
+                    return;
+                }
+                for c in n["nodes"].as_array().into_iter().flatten() {
+                    find(c, counts);
+                }
+            }
+            find(&tree, &mut counts);
+            sys::json("swaymsg", &["-t", "get_workspaces", "-r"])?
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|w| {
+                    let name = w["name"].as_str().unwrap_or_default().to_string();
+                    Workspace { windows: counts.get(&name).copied().unwrap_or(0), monitor: w["output"].as_str().unwrap_or_default().to_string(), active: w["focused"].as_bool() == Some(true), name }
+                })
+                .collect()
+        }
+        Wm::X11 => {
+            sys::run("wmctrl", &["-d"])?
+                .lines()
+                .map(|l| {
+                    let f: Vec<&str> = l.split_whitespace().collect();
+                    let idx: usize = f.first().and_then(|x| x.parse().ok()).unwrap_or(0);
+                    let wins = sys::run("wmctrl", &["-l"]).unwrap_or_default().lines().filter(|w| w.split_whitespace().nth(1).and_then(|d| d.parse::<usize>().ok()) == Some(idx)).count();
+                    Workspace { name: (idx + 1).to_string(), monitor: String::new(), windows: wins, active: f.get(1) == Some(&"*") }
+                })
+                .collect()
+        }
+        Wm::Other => return Err(not_here("workspaces")),
+    };
+    v.sort_by(|a, b| match (a.name.parse::<i64>(), b.name.parse::<i64>()) {
+        (Ok(x), Ok(y)) => x.cmp(&y),
+        _ => a.name.cmp(&b.name),
+    });
+    Ok(v)
+}
+
+/// X11 desktops are 0-based internally, 1-based for people.
+fn x11_desktop(name: &str) -> Result<String> {
+    let n: usize = name.parse().map_err(|_| anyhow::anyhow!("X11 workspaces are numbers (1, 2, …)"))?;
+    Ok(n.saturating_sub(1).to_string())
+}
+
+pub fn switch_workspace(name: &str) -> Result<()> {
+    match detect() {
+        Wm::Hyprland => hypr(&format!("hl.dsp.focus({{workspace=\"{name}\"}})"), &format!("workspace {name}")),
+        Wm::Niri => niri(&["focus-workspace", name]),
+        Wm::Sway => sway(&if name.parse::<i64>().is_ok() { format!("workspace number {name}") } else { format!("workspace {name}") }),
+        Wm::X11 => wmctrl(&["-s", &x11_desktop(name)?]),
+        Wm::Other => Err(not_here("switching workspaces")),
+    }
+}
+
+pub fn move_to_workspace(w: &Win, name: &str, follow: bool) -> Result<()> {
+    match detect() {
+        Wm::Hyprland => hypr(
+            &format!("hl.dsp.window.move({{{}, workspace=\"{name}\", follow={follow}}})", hw(w)),
+            &format!("{} {name},address:{}", if follow { "movetoworkspace" } else { "movetoworkspacesilent" }, w.hwnd),
+        ),
+        Wm::Niri => niri(&["move-window-to-workspace", "--window-id", &w.hwnd, "--focus", if follow { "true" } else { "false" }, name]),
+        Wm::Sway => {
+            let ws = if name.parse::<i64>().is_ok() { format!("number {name}") } else { name.to_string() };
+            sw(w, &format!("move container to workspace {ws}"))?;
+            if follow { sway(&format!("workspace {ws}")) } else { Ok(()) }
+        }
+        Wm::X11 => {
+            let d = x11_desktop(name)?;
+            wmctrl(&["-i", "-r", &w.hwnd, "-t", &d])?;
+            if follow { wmctrl(&["-s", &d]) } else { Ok(()) }
+        }
+        Wm::Other => Err(not_here("moving windows between workspaces")),
+    }
+}
+
 // ------------------------------------------------------------------ selectors
 
 /// Same selector syntax as Windows: active | title:<t> | exact:<t> | class:<c> | process:<exe> |

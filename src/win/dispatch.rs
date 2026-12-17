@@ -98,6 +98,12 @@ fn needs_desktop(c: &Cmd) -> bool {
     )
 }
 
+/// A command that only exists on Linux: say how to run it on a Linux PC instead of "not found".
+fn linux_only(name: &str, args: &[String]) -> anyhow::Error {
+    let rest = args.iter().skip_while(|a| a.starts_with('-')).cloned().collect::<Vec<_>>().join(" ");
+    anyhow::anyhow!("`{name}` is a Linux command — to use it on a Linux PC: ncmd @<pc> {rest}")
+}
+
 pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
     if needs_desktop(&cmd) && !agent::relayed() && std::env::var_os("NCMD_NO_RELAY").is_none() && !agent::has_desktop() {
         return agent::relay(args);
@@ -198,6 +204,7 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
             }
         },
         Cmd::Help { topic } => help::help(&topic),
+        Cmd::Workspace { .. } => return Err(linux_only("workspace", args)),
         Cmd::Unlock => bail!(
             "unlocking Windows isn't supported yet: its sign-in screen only takes input from a SYSTEM \
              service, which ncmd doesn't install (yet). `ncmd unlock` works on Linux PCs (ncmd @<pc> unlock)"
@@ -305,6 +312,8 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
                 }
                 WinCmd::Flash { t, count } => each(&t, |w| window::flash(w, count)),
                 WinCmd::Top { t, state } => each(&t, |w| window::set_topmost(w, state).map(|_| ())),
+                WinCmd::Float { .. } => return Err(linux_only("win float", args)),
+                WinCmd::Pin { .. } => return Err(linux_only("win pin", args)),
                 WinCmd::Opacity { t, percent } => each(&t, |w| window::set_opacity(w, percent)),
                 WinCmd::Move { t, x, y } => each(&t, |w| window::set_frame(w, Some(x), Some(y), None, None)),
                 WinCmd::Resize { t, width, height } => {

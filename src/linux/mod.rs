@@ -58,6 +58,7 @@ fn needs_desktop(cmd: &Cmd) -> bool {
             | Cmd::Brightness(_)
             | Cmd::SetDisplay(_)
             | Cmd::Lock
+            | Cmd::Workspace { .. }
             | Cmd::Unlock
             | Cmd::Sleep { .. }
             | Cmd::Hibernate { .. }
@@ -571,6 +572,23 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
             let script = if command.len() == 1 && command[0] == "-" { read_input("-")? } else { command.join(" ") };
             return service::shell(&script, using.as_deref());
         }
+        Cmd::Workspace { name: None, window: None, .. } => {
+            let l = wm::workspaces()?;
+            if json {
+                print_json(&l)
+            } else {
+                for w in l {
+                    println!("{} {:<10} {:>2} window{}  {}", if w.active { "*" } else { " " }, w.name, w.windows, if w.windows == 1 { " " } else { "s" }, w.monitor);
+                }
+            }
+        }
+        Cmd::Workspace { name: Some(n), window: None, .. } => wm::switch_workspace(&n)?,
+        Cmd::Workspace { name: Some(n), window: Some(sel), follow } => {
+            for w in wm::resolve(&sel)?.into_iter().take(1) {
+                wm::move_to_workspace(&w, &n, follow)?;
+            }
+        }
+        Cmd::Workspace { name: None, window: Some(_), .. } => bail!("say which workspace: ncmd workspace 3 --move active"),
         Cmd::Lock => power::lock()?,
         Cmd::Unlock => {
             let pw = ncmd_client::secret_for(args, "this PC")?.context("no password given")?;
@@ -797,6 +815,8 @@ fn win(w: WinCmd, json: bool, args: &[String]) -> Result<i32> {
         WinCmd::ToggleHide(t) => each(&t, &|x| if x.minimized { wm::restore(x) } else { wm::minimize(x) }),
         WinCmd::Flash { .. } => bail!("flashing a window isn't possible on {}", wm::name(wm::detect())),
         WinCmd::Top { t, state } => each(&t, &|x| wm::set_topmost(x, state.apply(x.topmost))),
+        WinCmd::Float { t, state } => each(&t, &|x| wm::set_floating(x, state.apply(x.floating))),
+        WinCmd::Pin { t, state } => each(&t, &|x| wm::set_pinned(x, state.apply(x.topmost))),
         WinCmd::Opacity { t, percent } => each(&t, &|x| wm::set_opacity(x, percent)),
         WinCmd::Move { t, x, y } => each(&t, &|w| wm::set_frame_checked(w, Some(x), Some(y), None, None)),
         WinCmd::Resize { t, width, height } | WinCmd::ClientSize { t, width, height } => {
