@@ -201,7 +201,7 @@ fn unbind(b: &Bind) -> Result<()> {
     match b.via {
         Via::HyprLua => hyprctl(&["eval", &format!("hl.unbind({})", lua_str(&hypr_lua_keys(b)))]),
         Via::HyprClassic => hyprctl(&["keyword", "unbind", &format!("{},code:{}", hypr_mods(b.mods).join(" "), b.code + 8)]),
-        Via::Sway => crate::linux::sys::run("swaymsg", &["unbindcode", &sway_keys(b)]).map(|_| ()),
+        Via::Sway => crate::linux::sys::run("swaymsg", &["--", "unbindcode", &sway_keys(b)]).map(|_| ()),
         Via::Evdev => Ok(()),
     }
 }
@@ -212,7 +212,7 @@ fn bind(b: &Bind) -> Result<()> {
         Via::HyprLua => hyprctl(&["eval", &format!("hl.bind({}, hl.dsp.exec_cmd({}))", lua_str(&hypr_lua_keys(b)), lua_str(&shell_line(&b.command)))]),
         Via::HyprClassic => hyprctl(&["keyword", "bind", &format!("{},code:{},exec,{}", hypr_mods(b.mods).join(" "), b.code + 8, shell_line(&b.command))]),
         Via::Sway => {
-            let o = crate::linux::sys::run("swaymsg", &["bindcode", "--no-warn", &sway_keys(b), "exec", &shell_line(&b.command)])?;
+            let o = crate::linux::sys::run("swaymsg", &["--", "bindcode", "--no-warn", &sway_keys(b), "exec", &shell_line(&b.command)])?;
             if o.contains("\"success\": false") || o.contains("Error") {
                 bail!("sway: {}", o.trim());
             }
