@@ -29,7 +29,7 @@ With [Scoop](https://scoop.sh):
 scoop bucket add ncmd https://github.com/Trlydev/ncmd
 scoop install ncmd          # or, for use over SSH (system PATH):  scoop install -g ncmd   (as admin)
 ```
-Or download `ncmd.exe` from the releases and let it install itself. ncmd isn't code-signed yet,
+Or download `ncmd.exe` (`ncmd-arm64.exe` on ARM PCs) from the releases and let it install itself. ncmd isn't code-signed yet,
 so **double-clicking** a browser-downloaded copy shows "Windows protected your PC" (click
 *More info → Run anyway*). Running it from a terminal doesn't, and neither does Scoop. To clear
 the flag once: `Unblock-File .\ncmd.exe`.
@@ -53,7 +53,7 @@ itself and hands the command to the agent, which runs it and sends back output a
 * Updating over SSH (`ncmd install` with a newer exe) restarts the agent with the new version.
 
 ## On Linux
-Download `ncmd-linux-x86_64` from the releases, then let it install itself:
+Download `ncmd-linux-x86_64` (or `ncmd-linux-aarch64`) from the releases, then let it install itself:
 ```
 chmod +x ncmd-linux-x86_64 && ./ncmd-linux-x86_64 install     # -> ~/.local/bin/ncmd, starts the agent
 ncmd update                       # later: latest release, checksum-verified
@@ -142,6 +142,36 @@ ncmd agent service on --allow-admin    # also: ncmd admin <command> = run as adm
   running as you could then get admin rights without a prompt, so it's off by default.
 * It runs from its own copy in Program Files (only admins can replace it); `ncmd agent service off`
   removes it; `ncmd install` / `update` (elevated) keep it current.
+
+## Updates: ncmd, drivers, everything
+```
+ncmd update                 # ncmd itself (Scoop installs: hands over to `scoop update ncmd`)
+ncmd update drivers         # drivers and firmware only
+ncmd update all             # everything
+```
+`drivers` and `all` show a numbered list; type `1 2`, `1-3`, `0` for all, Enter for none
+(`--yes` takes everything, `--select "1 3"` picks without asking, `--check` only lists, `--json`).
+`ncmd @all update all --yes` updates every PC you're logged in to.
+
+| | `update drivers` | `update all` |
+|---|---|---|
+| Windows | Windows Update's driver and firmware updates (all vendors: NVIDIA, AMD, Intel, chipset, network, audio … as published there) | all of Windows Update + winget and Scoop apps + ncmd |
+| Linux | kernel, firmware, CPU microcode, Mesa / Vulkan / NVIDIA / Xorg, device firmware (fwupd) | all system packages (pacman, apt, dnf, zypper) + Flatpak + firmware + ncmd |
+
+* Windows installs updates only from a local admin terminal or as SYSTEM: with the ncmd service
+  (`ncmd agent service on`) it works from a normal terminal, over SSH and from other PCs.
+* Windows Update's GPU / chipset drivers are often older than the vendor's newest (NVIDIA App, AMD
+  Software, Intel DSA); those tools can't be driven silently, so ncmd doesn't.
+* Arch: a partial upgrade can break the system, so picking any pacman update upgrades all packages
+  (`checkupdates` from pacman-contrib lists them safely). Package managers ask for the sudo password
+  in your terminal.
+
+## Tab completion
+`ncmd install` sets it up for bash, zsh and fish on Linux. Otherwise:
+```
+ncmd completions bash > ~/.local/share/bash-completion/completions/ncmd
+ncmd completions powershell | Out-String | Invoke-Expression     # put this line in $PROFILE
+```
 
 ## Getting help
 ```
@@ -299,8 +329,10 @@ vm/             Windows and Arch Linux test VMs and their smoke tests
 
 ## Releasing
 Bump `version` in Cargo.toml, commit, then `git tag v<version> && git push --tags`. The release
-workflow builds `ncmd.exe` and `ncmd-linux-x86_64` (with `.sha256` files), attaches them to a GitHub
-release and updates `bucket/ncmd.json` (Scoop).
+workflow builds `ncmd.exe`, `ncmd-arm64.exe`, `ncmd-linux-x86_64` and `ncmd-linux-aarch64` (with
+`.sha256` files), attaches them to a GitHub release and updates `bucket/ncmd.json` (Scoop, x64 + arm64).
+CI (`.github/workflows/ci.yml`) runs the unit tests on Linux and Windows and builds every target on
+each push.
 
 ## Building
 On Windows (MSVC or GNU toolchain):
