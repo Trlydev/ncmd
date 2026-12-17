@@ -263,23 +263,62 @@ pub fn play(p: &Play) -> Result<()> {
 // ------------------------------------------------------------------ screen
 
 /// PNG of the whole screen, or a region (x, y, w, h). Wayland via grim (wlroots, Hyprland, niri).
-pub fn capture_png(region: Option<(i32, i32, i32, i32)>) -> Result<Vec<u8>> {
-    if !wayland() {
-        bail!("screenshots on X11 aren't supported yet");
+/// What to capture.
+pub enum Area<'a> {
+    All,
+    Region(i32, i32, i32, i32),
+    /// A monitor by output name (exact pixels even with scaling).
+    Output(&'a str),
+}
+
+/// A PNG of the screen: grim on wlroots Wayland (Hyprland, sway, niri …), maim or ImageMagick on X11.
+pub fn capture_png_area(area: Area) -> Result<Vec<u8>> {
+    let run = |prog: &str, a: &[String]| -> Result<Vec<u8>> {
+        let o = Command::new(prog).args(a).output().map_err(|_| anyhow::anyhow!("`{prog}` is not installed ({})", super::sys::package_hint(prog)))?;
+        if !o.status.success() || o.stdout.is_empty() {
+            bail!("{prog} failed: {} (this desktop may not allow screenshots this way)", String::from_utf8_lossy(&o.stderr).trim());
+        }
+        Ok(o.stdout)
+    };
+    if wayland() {
+        let mut a: Vec<String> = Vec::new();
+        match area {
+            Area::All => {}
+            Area::Region(x, y, w, h) => a.extend(["-g".into(), format!("{x},{y} {w}x{h}")]),
+            Area::Output(o) => a.extend(["-o".into(), o.to_string()]),
+        }
+        a.extend(["-t".into(), "png".into(), "-".into()]);
+        return run("grim", &a);
     }
-    let mut a: Vec<String> = Vec::new();
+    // X11: monitors are regions of the one root window
+    let region = match area {
+        Area::All => None,
+        Area::Region(x, y, w, h) => Some((x, y, w, h)),
+        Area::Output(o) => {
+            let m = super::wm::monitors()?.into_iter().find(|m| m.device == o).context("no such monitor")?;
+            Some((m.x, m.y, m.width, m.height))
+        }
+    };
+    if super::sys::have("maim") {
+        let mut a: Vec<String> = vec!["-f".into(), "png".into()];
+        if let Some((x, y, w, h)) = region {
+            a.extend(["-g".into(), format!("{w}x{h}+{x}+{y}")]);
+        }
+        return run("maim", &a);
+    }
+    let mut a: Vec<String> = vec!["-window".into(), "root".into()];
     if let Some((x, y, w, h)) = region {
-        a.push("-g".into());
-        a.push(format!("{x},{y} {w}x{h}"));
+        a.extend(["-crop".into(), format!("{w}x{h}+{x}+{y}")]);
     }
-    a.push("-t".into());
-    a.push("png".into());
-    a.push("-".into());
-    let o = Command::new("grim").args(&a).output().map_err(|_| anyhow::anyhow!("`grim` is not installed"))?;
-    if !o.status.success() {
-        bail!("grim failed: {} (this desktop may not allow screenshots this way)", String::from_utf8_lossy(&o.stderr).trim());
-    }
-    Ok(o.stdout)
+    a.push("png:-".into());
+    run("import", &a).map_err(|e| anyhow::anyhow!("{e:#} — install maim or imagemagick for X11 screenshots"))
+}
+
+pub fn capture_png(region: Option<(i32, i32, i32, i32)>) -> Result<Vec<u8>> {
+    capture_png_area(match region {
+        Some((x, y, w, h)) => Area::Region(x, y, w, h),
+        None => Area::All,
+    })
 }
 
 pub fn get_pixel(x: i32, y: i32) -> Result<(u8, u8, u8)> {

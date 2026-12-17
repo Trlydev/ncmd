@@ -795,7 +795,7 @@ pub fn resolve(sel: &str) -> Result<Vec<Win>> {
     let (k, v) = sel.split_once(':').map(|(k, v)| (k.to_lowercase(), v)).unwrap_or_default();
     let hits: Vec<Win> = match (l.as_str(), k.as_str()) {
         ("active" | "foreground" | "fg", _) => all.into_iter().filter(|w| w.focused).collect(),
-        ("cursor" | "mouse", _) => return Err(anyhow::anyhow!("the `cursor` selector isn't supported on Linux yet")),
+        ("cursor" | "mouse", _) => under_cursor(all)?.into_iter().collect(),
         (_, "title" | "t") => all.into_iter().filter(|w| w.title.to_lowercase().contains(&v.to_lowercase())).collect(),
         (_, "exact") => all.into_iter().filter(|w| w.title == v).collect(),
         (_, "class" | "c" | "app") => all.into_iter().filter(|w| w.class.eq_ignore_ascii_case(v)).collect(),
@@ -814,6 +814,25 @@ pub fn resolve(sel: &str) -> Result<Vec<Win>> {
     let mut hits = hits;
     hits.sort_by_key(|w| !w.focused);
     Ok(hits)
+}
+
+/// The window under the mouse pointer.
+fn under_cursor(all: Vec<Win>) -> Result<Option<Win>> {
+    if detect() == Wm::X11 {
+        // xdotool knows the exact window, stacking included
+        let o = sys::run("xdotool", &["getmouselocation", "--shell"])?;
+        let id = o.lines().find_map(|l| l.strip_prefix("WINDOW=")).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        let want = format!("0x{id:x}");
+        // the pointer may be over a child of the managed window: fall back to the frame test
+        if let Some(w) = all.iter().find(|w| w.hwnd == want) {
+            return Ok(Some(w.clone()));
+        }
+    }
+    let (cx, cy) = cursor_pos().map_err(|_| anyhow::anyhow!("the `cursor` selector needs the pointer position, which {} doesn't share", name(detect())))?;
+    let mut hits: Vec<Win> = all.into_iter().filter(|w| w.visible && !w.minimized && cx >= w.x && cy >= w.y && cx < w.x + w.width && cy < w.y + w.height).collect();
+    // overlapping windows: the focused one is on top, then floating ones (above tiled)
+    hits.sort_by_key(|w| (!w.focused, !w.floating));
+    Ok(hits.into_iter().next())
 }
 
 /// Re-read a window after changing it.

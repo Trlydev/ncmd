@@ -135,6 +135,9 @@ pub fn discover(timeout: Duration) -> Result<Vec<(proto::Announce, IpAddr)>> {
                     }
                 }
             }
+            // Windows reports an ICMP "port unreachable" (e.g. our loopback probe when this PC
+            // isn't listening) as a reset on the next read: not the end of the replies
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
             Err(_) => break,
         }
     }

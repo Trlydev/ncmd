@@ -396,11 +396,21 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
             if sh.file.is_none() && !sh.clipboard {
                 bail!("give an output file and/or --clipboard");
             }
-            if sh.window.is_some() || sh.monitor.is_some() {
-                bail!("--window / --monitor screenshots aren't ported to Linux yet; use --region");
-            }
             crate::util::sleep_ms(sh.delay);
-            let png = desktop::capture_png(sh.region.as_ref().map(|r| (r[0], r[1], r[2], r[3])))?;
+            let png = if let Some(sel) = &sh.window {
+                let w = wm::resolve(sel)?.remove(0);
+                // the window's area of the screen (bring it to the front first)
+                let _ = wm::focus(&w);
+                crate::util::sleep_ms(150);
+                let w = wm::refresh(&w).unwrap_or(w);
+                desktop::capture_png_area(desktop::Area::Region(w.x, w.y, w.width, w.height))?
+            } else if let Some(i) = sh.monitor {
+                let mons = wm::monitors()?;
+                let m = mons.iter().find(|m| m.index == i).with_context(|| format!("no monitor {i} (see `ncmd monitor list`)"))?;
+                desktop::capture_png_area(desktop::Area::Output(&m.device))?
+            } else {
+                desktop::capture_png(sh.region.as_ref().map(|r| (r[0], r[1], r[2], r[3])))?
+            };
             if let Some(f) = &sh.file {
                 let fp = std::path::absolute(f)?;
                 if fp.extension().is_some_and(|e| !e.eq_ignore_ascii_case("png")) {
