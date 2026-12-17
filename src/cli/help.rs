@@ -215,6 +215,8 @@ static EXAMPLES: &[Ex] = &[
     ex(REMOTE, "root gamingpc", "interactive shell on that PC, like SSH (`exit` leaves)"),
     ex(REMOTE, "send report.pdf photos @gamingpc", "send files / folders (to its Downloads; @gamingpc:Desktop for another folder)"),
     ex(REMOTE, "get @gamingpc:Documents/notes.txt", "copy a file or folder from that PC to this folder"),
+    ex(REMOTE, "@all vol mute", "run a command on every PC you're logged in to"),
+    ex(REMOTE, "wake gamingpc --wait", "wake a sleeping PC over the network (Wake-on-LAN)"),
     ex(REMOTE, "hosts", "PCs you're logged in to"),
     ex(REMOTE, "remote status", "on? listening? firewall? which login methods?"),
     ex(REMOTE, "remote off", "stop accepting commands from the LAN"),

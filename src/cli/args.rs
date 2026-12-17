@@ -104,6 +104,14 @@ pub enum Cmd {
         #[arg(long)]
         overwrite: bool,
     },
+    /// Wake a sleeping / off PC over the network (Wake-on-LAN): `ncmd wake gamingpc`
+    Wake {
+        /// A PC you logged in to, or a MAC address
+        target: String,
+        /// Then wait until it's up
+        #[arg(long)]
+        wait: bool,
+    },
     /// Interactive shell on another PC, like SSH: `ncmd root gamingpc` (or `ncmd @gamingpc root`)
     Root {
         /// PC you logged in to (default: your default PC)

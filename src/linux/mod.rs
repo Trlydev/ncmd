@@ -633,6 +633,7 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
             return ncmd_client::xfer::send(&items, &target, overwrite);
         }
         Cmd::Get { source, to, overwrite } => return ncmd_client::xfer::get(&source, to.as_deref(), overwrite),
+        Cmd::Wake { target, wait } => return ncmd_client::wake::cmd_wake(&target, wait),
         Cmd::Run { .. } => bail!("`ncmd run` is handled before parsing"),
         Cmd::Install { system, no_agent, agent_only, .. } => return setup::install(system, no_agent, agent_only),
         Cmd::Update { check, force } => {

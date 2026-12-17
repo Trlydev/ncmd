@@ -134,6 +134,7 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
             return ncmd_client::xfer::send(&items, &target, overwrite);
         }
         Cmd::Get { source, to, overwrite } => return ncmd_client::xfer::get(&source, to.as_deref(), overwrite),
+        Cmd::Wake { target, wait } => return ncmd_client::wake::cmd_wake(&target, wait),
         Cmd::Remote(r) => match r {
             RemoteCmd::On { password, name } => agent::remote::on(password, name)?,
             RemoteCmd::Off => agent::remote::off()?,

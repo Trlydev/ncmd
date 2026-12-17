@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use ncmd_proto as proto;
 use serde::{Deserialize, Serialize};
 
+pub mod wake;
 pub mod xfer;
 
 pub use proto::TCP_PORT;
@@ -27,6 +28,9 @@ pub struct Host {
     pub auth: String,
     /// derived secret (hex); the password itself is never stored
     secret: String,
+    /// Network card address, learned when connecting (for `ncmd wake`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -82,7 +86,7 @@ impl Hosts {
 // ------------------------------------------------------------------ discovery
 
 /// Broadcast addresses of every IPv4 interface (plus the global one).
-fn broadcast_targets() -> Vec<Ipv4Addr> {
+pub(crate) fn broadcast_targets() -> Vec<Ipv4Addr> {
     let mut v = vec![Ipv4Addr::BROADCAST];
     if let Ok(ifs) = if_addrs::get_if_addrs() {
         for i in ifs {
@@ -277,8 +281,91 @@ fn open(target: Option<&str>) -> Result<(Host, TcpStream)> {
             connect(&ip.to_string(), a.port)?
         }
     };
+    // remember its network card for `ncmd wake` (from the ARP table, now that we've talked to it)
+    if let Ok(peer) = stream.peer_addr()
+        && let Some(mac) = wake::mac_of(peer.ip())
+        && let Some(e) = hs.hosts.iter_mut().find(|x| x.id == h.id)
+        && e.mac.as_deref() != Some(mac.as_str())
+    {
+        e.mac = Some(mac);
+        let _ = save(&hs);
+    }
     let h = hs.hosts.iter().find(|x| x.id == h.id).cloned().unwrap();
     Ok((h, stream))
+}
+
+/// The saved PC for a name / id (or the default PC).
+pub fn find_host(target: Option<&str>) -> Option<Host> {
+    let hs = load();
+    match target {
+        Some(t) => hs.find(t).cloned(),
+        None => hs.default.as_ref().and_then(|d| hs.hosts.iter().find(|h| &h.id == d).cloned()),
+    }
+}
+
+/// Run `args` on every PC you're logged in to at once; output grouped per PC.
+pub fn run_all(args: Vec<String>) -> Result<i32> {
+    let hosts = load().hosts;
+    if hosts.is_empty() {
+        bail!("no PCs yet — `ncmd discover`, then `ncmd login <pc>`");
+    }
+    let stdin = match secret_for(&args, "every PC")? {
+        Some(s) => Some(s),
+        None if args.iter().any(|a| a == "-") && !std::io::stdin().is_terminal() => {
+            let mut s = String::new();
+            std::io::stdin().read_to_string(&mut s)?;
+            Some(s)
+        }
+        None => None,
+    };
+    let (txc, rxc) = std::sync::mpsc::channel();
+    for h in hosts {
+        let (args, stdin, txc) = (args.clone(), stdin.clone(), txc.clone());
+        std::thread::spawn(move || {
+            let r = collect(&h.id, args, stdin);
+            let _ = txc.send((h.name, r));
+        });
+    }
+    drop(txc);
+    let mut worst = 0;
+    let color = std::io::stdout().is_terminal();
+    // print each PC's result as it finishes
+    for (name, r) in rxc {
+        let head = if color { format!("\x1b[1m── {name}\x1b[0m") } else { format!("── {name}") };
+        match r {
+            Ok((code, out, err)) => {
+                println!("{head}{}", if code != 0 { format!("  (exit {code})") } else { String::new() });
+                std::io::stdout().write_all(&out)?;
+                std::io::stderr().write_all(&err)?;
+                if code != 0 && worst == 0 {
+                    worst = code;
+                }
+            }
+            Err(e) => {
+                println!("{head}  (unreachable)");
+                eprintln!("ncmd: {e:#}");
+                worst = 1;
+            }
+        }
+        std::io::stdout().flush()?;
+    }
+    Ok(worst)
+}
+
+/// Run a command on one PC and collect (exit code, stdout, stderr).
+fn collect(target: &str, args: Vec<String>, stdin: Option<String>) -> Result<(i32, Vec<u8>, Vec<u8>)> {
+    let (_, mut rx, _tx) = session(Some(target), &proto::Request { args, stdin, ..Default::default() })?;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    loop {
+        let f = rx.recv()?;
+        match f.first() {
+            Some(&proto::OUT) => out.extend_from_slice(&f[1..]),
+            Some(&proto::ERR) => err.extend_from_slice(&f[1..]),
+            Some(&proto::EXIT) if f.len() >= 5 => return Ok((i32::from_le_bytes(f[1..5].try_into()?), out, err)),
+            Some(&proto::REFUSED) => bail!("{}", String::from_utf8_lossy(&f[1..])),
+            _ => {}
+        }
+    }
 }
 
 // ------------------------------------------------------------------ interactive shell
@@ -501,7 +588,8 @@ pub fn cmd_login(target: &str, cred: Cred) -> Result<i32> {
             ("password", proto::password_secret(&pw, &hello.salt)?)
         }
     };
-    let host = Host { id: hello.id.clone(), name: hello.name.clone(), addr, port, auth: auth.into(), secret: proto::to_hex(&secret) };
+    let mac = addr.parse::<IpAddr>().ok().and_then(wake::mac_of);
+    let host = Host { id: hello.id.clone(), name: hello.name.clone(), addr, port, auth: auth.into(), secret: proto::to_hex(&secret), mac };
     // prove it works before saving
     let code = run_on(connect(&host.addr, host.port)?, &host, vec!["--version".into()], None, true).map_err(|e| {
         if e.to_string().contains("rejected the login") {

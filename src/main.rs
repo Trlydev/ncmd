@@ -41,7 +41,11 @@ fn forward(target: Option<&str>, rest: &[String], verbose: bool) -> ExitCode {
     let r = if rest.is_empty() {
         Err(anyhow::anyhow!("give the command to run, e.g. `ncmd {} vol mute`", target.map_or("run".to_string(), |t| format!("@{t}"))))
     } else {
-        ncmd_client::run(target, rest.to_vec())
+        match target {
+            // `ncmd @all …`: every PC you're logged in to
+            Some(t) if t.eq_ignore_ascii_case("all") => ncmd_client::run_all(rest.to_vec()),
+            _ => ncmd_client::run(target, rest.to_vec()),
+        }
     };
     match r {
         Ok(c) => ExitCode::from(c.clamp(0, 255) as u8),
