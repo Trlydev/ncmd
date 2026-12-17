@@ -37,16 +37,26 @@ fn replace_file(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn install(system: bool) -> Result<i32> {
+/// The installed ncmd (user install first), if any.
+pub fn installed() -> Option<PathBuf> {
+    [false, true].into_iter().filter_map(|s| install_dir(s).ok()).map(|d| d.join("ncmd")).find(|p| p.is_file())
+}
+
+pub fn install(system: bool, no_agent: bool, agent_only: bool) -> Result<i32> {
     let me = std::env::current_exe()?;
     let dir = install_dir(system)?;
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let dst = dir.join("ncmd");
-    if me.canonicalize().ok() == dst.canonicalize().ok() {
-        println!("already installed at {}", dst.display());
-    } else {
-        replace_file(&me, &dst)?;
-        println!("installed   {}", dst.display());
+    if !agent_only {
+        std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        if me.canonicalize().ok() == dst.canonicalize().ok() {
+            println!("already installed at {}", dst.display());
+        } else {
+            replace_file(&me, &dst)?;
+            println!("installed   {}", dst.display());
+        }
+    }
+    if !no_agent {
+        setup_agent();
     }
     if !on_path(&dir) {
         let d = dir.display();
@@ -54,8 +64,31 @@ pub fn install(system: bool) -> Result<i32> {
         println!("  bash/zsh:  echo 'export PATH=\"{d}:$PATH\"' >> ~/.bashrc   (or ~/.zshrc)");
         println!("  fish:      fish_add_path {d}");
     }
-    println!("\nNext: `ncmd discover`, then `ncmd login <pc>`.  Updates: `ncmd update`.");
+    println!("\nControl other PCs:  `ncmd discover`, then `ncmd login <pc>`.");
+    println!("Let others control this one:  `ncmd remote on`.   Updates: `ncmd update`.");
     Ok(0)
+}
+
+/// Autostart entry + start the agent now (it runs commands from SSH and other PCs in the desktop).
+fn setup_agent() {
+    use crate::agent;
+    match agent::set_autostart(true) {
+        Ok(()) => println!("agent       starts at login (~/.config/autostart/ncmd-agent.desktop)"),
+        Err(e) => println!("agent       autostart entry not written: {e:#}"),
+    }
+    if let Some((wm, file, line)) = agent::compositor_autostart_hint() {
+        println!("            {wm} doesn't read autostart entries — add this line to {}:", file.display());
+        println!("              {line}");
+    }
+    if agent::running().is_some() {
+        let ok = agent::restart_from(&agent::agent_exe());
+        println!("agent       {}", if ok { "restarted with this version" } else { "running (restart it: `ncmd agent stop`, `ncmd agent start`)" });
+    } else {
+        match agent::start() {
+            Ok(m) => println!("agent       {m}"),
+            Err(e) => println!("agent       not started: {e:#}"),
+        }
+    }
 }
 
 pub fn update(check: bool, force: bool) -> Result<i32> {
@@ -83,7 +116,13 @@ pub fn update(check: bool, force: bool) -> Result<i32> {
     Ok(0)
 }
 
-pub fn uninstall(purge: bool) -> Result<i32> {
+pub fn uninstall(purge: bool, agent_only: bool) -> Result<i32> {
+    crate::agent::stop_quiet();
+    let _ = crate::agent::set_autostart(false);
+    println!("agent       stopped, autostart removed");
+    if agent_only {
+        return Ok(0);
+    }
     let mut removed = false;
     for system in [false, true] {
         let p = install_dir(system)?.join("ncmd");

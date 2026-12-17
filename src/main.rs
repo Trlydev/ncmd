@@ -31,7 +31,7 @@ use clap::Parser;
 pub use cli::args::Cli;
 pub use cli::check_args;
 #[cfg(target_os = "linux")]
-use linux::dispatch;
+use linux::{agent, dispatch};
 #[cfg(windows)]
 pub use win::dispatch::{dispatch, run_args};
 

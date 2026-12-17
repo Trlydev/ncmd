@@ -419,16 +419,6 @@ pub fn restore(w: &Win) -> Result<()> {
     }
 }
 
-pub fn fullscreen(w: &Win) -> Result<()> {
-    match detect() {
-        Wm::Hyprland => hypr(&format!("hl.dsp.window.fullscreen({{{}}})", hw(w)), "fullscreen 0"),
-        Wm::Niri => niri(&["fullscreen-window", "--id", &w.hwnd]),
-        Wm::Sway => sw(w, "fullscreen toggle"),
-        Wm::X11 => wmctrl(&["-ir", &w.hwnd, "-b", "toggle,fullscreen"]),
-        Wm::Other => Err(not_here("fullscreen")),
-    }
-}
-
 fn ensure_floating(w: &Win) -> Result<()> {
     if w.floating {
         return Ok(());

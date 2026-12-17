@@ -37,6 +37,7 @@ pub fn norm_exe(s: &str) -> String {
 }
 
 /// Quote one argument per the MSVCRT CommandLineToArgvW rules.
+#[cfg(any(windows, test))]
 pub fn quote_arg(a: &str) -> String {
     if !a.is_empty() && !a.contains([' ', '\t', '"', '\n']) {
         return a.to_string();
@@ -174,6 +175,23 @@ pub fn read_password(prompt: &str) -> anyhow::Result<String> {
     }
     r?;
     let p = line.trim_end_matches(['\r', '\n']).to_string();
+    if p.is_empty() {
+        anyhow::bail!("no password given (or pass it with --password)");
+    }
+    Ok(p)
+}
+
+#[cfg(unix)]
+/// Prompt on stderr and read a line without echoing it (a plain line when input is piped).
+pub fn read_password(prompt: &str) -> anyhow::Result<String> {
+    use std::io::{BufRead, IsTerminal};
+    let p = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password(prompt)?
+    } else {
+        let mut l = String::new();
+        std::io::stdin().lock().read_line(&mut l)?;
+        l.trim_end_matches(['\r', '\n']).to_string()
+    };
     if p.is_empty() {
         anyhow::bail!("no password given (or pass it with --password)");
     }

@@ -1,4 +1,5 @@
 //! The Linux implementation: what ncmd does on a Linux PC.
+pub mod agent;
 pub mod audio;
 pub mod ddc;
 pub mod desktop;
@@ -42,7 +43,48 @@ fn windows_only(name: &str, args: &[String]) -> anyhow::Error {
     anyhow::anyhow!("`{name}` is a Windows command — to use it on a Windows PC: ncmd @<pc> {rest}")
 }
 
+/// Commands that need the graphical session (or, for power, its polkit rights). From SSH they go
+/// to the agent in the desktop session.
+fn needs_desktop(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Win(_)
+            | Cmd::Monitor(_)
+            | Cmd::Brightness(_)
+            | Cmd::SetDisplay(_)
+            | Cmd::Lock
+            | Cmd::Sleep { .. }
+            | Cmd::Hibernate { .. }
+            | Cmd::Shutdown(_)
+            | Cmd::Reboot(_)
+            | Cmd::Logoff { .. }
+            | Cmd::KeepAwake { .. }
+            | Cmd::Key(_)
+            | Cmd::Type { .. }
+            | Cmd::Mouse(_)
+            | Cmd::Clip(_)
+            | Cmd::Msgbox(_)
+            | Cmd::Confirm { .. }
+            | Cmd::Notify { .. }
+            | Cmd::Screenshot(_)
+            | Cmd::GetPixel { .. }
+            | Cmd::Exec(_)
+            | Cmd::Media(_)
+            | Cmd::Diag
+    )
+}
+
 pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
+    if needs_desktop(&cmd) && !agent::relayed() && !agent::has_desktop() && std::env::var_os("NCMD_NO_RELAY").is_none() {
+        if agent::running().is_some() {
+            return agent::relay(args);
+        }
+        // no agent: borrow the desktop's variables and try here (works for most things but
+        // power actions, which polkit only allows from inside the session)
+        if !agent::import_desktop_env() {
+            debug!("no desktop session found for {:?}", args.first());
+        }
+    }
     match cmd {
         Cmd::Vol(v) => match v {
             VolCmd::Get(d) => {
@@ -568,17 +610,104 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
         Cmd::Default { target: None } => return ncmd_client::cmd_hosts(),
         Cmd::Root { target } => return ncmd_client::root(target.as_deref()),
         Cmd::Run { .. } => bail!("`ncmd run` is handled before parsing"),
-        Cmd::Install { system, .. } => return setup::install(system),
-        Cmd::Update { check, force } => return setup::update(check, force),
-        Cmd::Uninstall { purge, .. } => return setup::uninstall(purge),
+        Cmd::Install { system, no_agent, agent_only, .. } => return setup::install(system, no_agent, agent_only),
+        Cmd::Update { check, force } => {
+            let r = setup::update(check, force)?;
+            // the agent picks up the new version
+            if !check && agent::running().is_some() {
+                agent::restart_from(&agent::agent_exe());
+            }
+            return Ok(r);
+        }
+        Cmd::Uninstall { purge, agent_only } => return setup::uninstall(purge, agent_only),
+        Cmd::Remote(r) => match r {
+            RemoteCmd::On { password, name } => agent::remote::on(password, name)?,
+            RemoteCmd::Off => agent::remote::off()?,
+            RemoteCmd::Password { password, clear } => agent::remote::password(password, clear)?,
+            RemoteCmd::Key { clear } => agent::remote::key(clear)?,
+            RemoteCmd::Name { name } => agent::remote::set_name(&name)?,
+            RemoteCmd::Status => {
+                let st = agent::remote::status();
+                if json {
+                    print_json(&st)
+                } else {
+                    println!(
+                        "remote {} — '{}' port {}, login by {}, firewall {}, {}",
+                        if st.enabled { "on" } else { "off" },
+                        st.name,
+                        st.port,
+                        if st.auth.is_empty() { "nothing (set a password or key)".into() } else { st.auth.join(" or ") },
+                        if st.firewall { "not blocking" } else { "active (see `ncmd remote on` for the rule to add)" },
+                        if st.listening { "listening" } else { "not listening (agent running?)" }
+                    )
+                }
+            }
+        },
+        Cmd::Agent(a) => match a {
+            AgentCmd::Run { logon } => agent::serve(logon)?,
+            AgentCmd::Status => {
+                let (running, text) = agent::status();
+                println!("{text}");
+                return Ok(if running { 0 } else { 1 });
+            }
+            AgentCmd::Autostart { state: None } => println!("autostart at login: {}", if agent::autostart() { "on" } else { "off" }),
+            AgentCmd::Autostart { state: Some(st) } => {
+                let on = st == crate::util::OnOff::On;
+                agent::set_autostart(on)?;
+                println!(
+                    "the agent will {}start at login{}",
+                    if on { "" } else { "not " },
+                    if on { "" } else { " (still running now; `ncmd agent stop` stops it)" }
+                );
+                if on && let Some((wm, file, line)) = agent::compositor_autostart_hint() {
+                    println!("{wm} doesn't read autostart entries — add this line to {}:\n  {line}", file.display());
+                }
+            }
+            AgentCmd::Stop => agent::stop()?,
+            AgentCmd::Start => match agent::status() {
+                (true, st) => println!("{st}"),
+                _ => println!("{}", agent::start()?),
+            },
+        },
+        Cmd::Hotkey(hk) => {
+            use agent::hotkey;
+            let reload = |what: &str| match agent::reload_hotkeys() {
+                Some(r) => print!("{r}"),
+                None => println!("{what} — the agent isn't running, so hotkeys aren't active yet (`ncmd agent start`)"),
+            };
+            match hk {
+                HotkeyCmd::Add { keys, command } => {
+                    let k = hotkey::add(&keys, &command)?;
+                    reload(&format!("saved {k}"));
+                }
+                HotkeyCmd::Remove { keys } => {
+                    if !hotkey::remove(&keys)? {
+                        bail!("no hotkey {keys} (see `ncmd hotkey list`)");
+                    }
+                    reload(&format!("removed {keys}"));
+                }
+                HotkeyCmd::List => {
+                    let l = hotkey::list()?;
+                    if json {
+                        print_json(&l)
+                    } else if l.is_empty() {
+                        println!("no hotkeys yet — e.g. `ncmd hotkey add ctrl+alt+m vol mute`  ({})", hotkey::config_path())
+                    } else {
+                        for h in l {
+                            println!("{:<18} ncmd {}", h.keys, h.command)
+                        }
+                    }
+                }
+                HotkeyCmd::Reload => reload("config is fine"),
+            }
+        }
         Cmd::Wait { ms } => crate::util::sleep_ms(ms),
         Cmd::Reg(_) => return Err(windows_only("reg", args)),
         Cmd::Refresh { .. } => return Err(windows_only("refresh", args)),
-        _ => bail!(
-            "`{}` isn't ported to Linux yet (0.7 is in progress) — on a Windows PC: ncmd @<pc> {}",
-            args.first().map_or("", |s| s.as_str()),
-            args.join(" ")
-        ),
+        Cmd::Screensaver { .. } => {
+            let e = windows_only("screensaver", args);
+            bail!("{e} (on Linux: `ncmd lock` or `ncmd monitor off`)")
+        }
     }
     Ok(0)
 }

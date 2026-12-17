@@ -22,7 +22,6 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::Authorization::*;
 use windows::Win32::Security::*;
@@ -35,26 +34,9 @@ use windows::core::{PCWSTR, PWSTR};
 
 use crate::util::h;
 
-const RELAYED_ENV: &str = "NCMD_RELAYED";
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub use crate::common::agentio::{FrameSink, RELAYED_ENV, Request, Sink, read_frame, relayed, run_command, write_frame};
 
-#[derive(Serialize, Deserialize, Default)]
-struct Request {
-    args: Vec<String>,
-    cwd: String,
-    stdin: Option<String>,
-    #[serde(default)]
-    quit: bool,
-    /// Upgrade: start the agent from this exe, then exit.
-    #[serde(default)]
-    restart: Option<String>,
-    /// The client's own exe: the command runs with the caller's ncmd version, not the agent's.
-    #[serde(default)]
-    exe: Option<String>,
-    /// Re-read hotkeys.json and report what got registered.
-    #[serde(default)]
-    hotkeys_reload: bool,
-}
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn pipe_name(session: u32) -> String {
     format!(r"\\.\pipe\ncmd-agent-{session}")
@@ -76,11 +58,6 @@ pub fn has_desktop() -> bool {
         const WSF_VISIBLE: u32 = 1;
         ok && (f.dwFlags & WSF_VISIBLE) != 0
     }
-}
-
-/// Set in processes the agent starts, so they never relay again.
-pub fn relayed() -> bool {
-    std::env::var_os(RELAYED_ENV).is_some()
 }
 
 pub fn current_session() -> u32 {
@@ -119,26 +96,6 @@ fn user_sid(pid: Option<u32>) -> Result<String> {
         let _ = LocalFree(Some(HLOCAL(s.0 as *mut c_void)));
         Ok(out)
     }
-}
-
-// ------------------------------------------------------------------ frames
-
-fn write_frame(w: &mut impl Write, kind: u8, data: &[u8]) -> std::io::Result<()> {
-    let mut b = Vec::with_capacity(5 + data.len());
-    b.push(kind);
-    b.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    b.extend_from_slice(data);
-    w.write_all(&b)?;
-    w.flush()
-}
-
-fn read_frame(r: &mut impl Read) -> std::io::Result<(u8, Vec<u8>)> {
-    let mut hdr = [0u8; 5];
-    r.read_exact(&mut hdr)?;
-    let len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
-    let mut data = vec![0u8; len];
-    r.read_exact(&mut data)?;
-    Ok((hdr[0], data))
 }
 
 // ------------------------------------------------------------------ server
@@ -289,84 +246,6 @@ fn handle(conn: File) -> Result<()> {
     Ok(())
 }
 
-/// Where a running command's output goes: the local pipe (SSH relay) or an encrypted LAN channel.
-pub trait FrameSink: Send {
-    fn frame(&mut self, kind: u8, data: &[u8]) -> std::io::Result<()>;
-}
-
-impl FrameSink for File {
-    fn frame(&mut self, kind: u8, data: &[u8]) -> std::io::Result<()> {
-        write_frame(self, kind, data)
-    }
-}
-
-pub type Sink = Arc<Mutex<dyn FrameSink>>;
-
-/// Run `exe args` without a window, streaming stdout (kind 1) and stderr (kind 2) into `out`.
-/// Returns the exit code, or None if the client went away (then the command is killed).
-/// `gone` can also be set by the caller (e.g. a thread that noticed the network client hung up).
-pub fn run_command(
-    exe: &std::path::Path,
-    args: &[String],
-    cwd: Option<&std::path::Path>,
-    stdin: Option<String>,
-    out: Sink,
-    gone: Arc<std::sync::atomic::AtomicBool>,
-) -> Result<Option<i32>> {
-    use std::sync::atomic::Ordering::Relaxed;
-    let mut cmd = Command::new(exe);
-    cmd.args(args)
-        .env(RELAYED_ENV, "1")
-        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW);
-    if let Some(d) = cwd.filter(|d| d.is_dir()) {
-        cmd.current_dir(d);
-    }
-    let mut child = cmd.spawn().context("start ncmd")?;
-    if let (Some(text), Some(mut si)) = (stdin, child.stdin.take()) {
-        std::thread::spawn(move || {
-            let _ = si.write_all(text.as_bytes());
-        });
-    }
-    let pump = |src: Box<dyn Read + Send>, kind: u8| {
-        let out = out.clone();
-        let gone = gone.clone();
-        std::thread::spawn(move || {
-            let mut src = src;
-            let mut buf = [0u8; 8192];
-            loop {
-                match src.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if out.lock().unwrap().frame(kind, &buf[..n]).is_err() {
-                            gone.store(true, Relaxed);
-                            break;
-                        }
-                    }
-                }
-            }
-        })
-    };
-    let t1 = pump(Box::new(child.stdout.take().unwrap()), 1);
-    let t2 = pump(Box::new(child.stderr.take().unwrap()), 2);
-    // Client gone (Ctrl+C in the SSH session / on the Linux side) -> stop the command too.
-    let code = loop {
-        if let Some(s) = child.try_wait()? {
-            break s.code().unwrap_or(1);
-        }
-        if gone.load(Relaxed) {
-            let _ = child.kill();
-            return Ok(None);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    };
-    let _ = t1.join();
-    let _ = t2.join();
-    Ok(Some(code))
-}
-
 // ------------------------------------------------------------------ client
 
 /// Sessions to try, best first: the physical console, then any other active (RDP) session.
@@ -462,26 +341,8 @@ pub fn relay(args: &[String]) -> Result<i32> {
         hotkeys_reload: false,
     };
     debug!("agent: relaying {:?} to session {session}", req.args);
-    let mut line = serde_json::to_vec(&req)?;
-    line.push(b'\n');
-    pipe.write_all(&line)?;
-    let mut out = std::io::stdout();
-    let mut err = std::io::stderr();
-    loop {
-        let (kind, data) = read_frame(&mut pipe).context("agent closed the connection")?;
-        match kind {
-            1 => {
-                out.write_all(&data)?;
-                out.flush()?;
-            }
-            2 => {
-                err.write_all(&data)?;
-                err.flush()?;
-            }
-            3 if data.len() == 4 => return Ok(i32::from_le_bytes([data[0], data[1], data[2], data[3]])),
-            _ => bail!("bad frame from agent"),
-        }
-    }
+    pipe.write_all(&req.line()?)?;
+    crate::common::agentio::print_frames(&mut pipe)
 }
 
 /// `ncmd agent status`: (running?, text).

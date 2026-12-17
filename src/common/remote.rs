@@ -1,8 +1,11 @@
 //! LAN remote control (no SSH): `ncmd remote on --password …` makes the desktop agent accept
-//! commands from the native Linux `ncmd` (and answer its discovery broadcasts).
-//! Protocol and crypto: crates/proto. Settings: %APPDATA%\ncmd\remote.json (readable by this user
-//! and admins only); secrets are DPAPI-encrypted bound to this machine. (Per-user DPAPI can't be
-//! used: an SSH login with a key never unlocks it, so `ncmd remote …` over SSH would fail.)
+//! commands from any other PC's ncmd, Windows or Linux (and answer its discovery broadcasts).
+//! Protocol and crypto: crates/proto. The same code serves on both OSes; only where the settings
+//! live, how the secrets are kept and the firewall differ:
+//! - Windows: %APPDATA%\ncmd\remote.json (this user and admins only); secrets DPAPI-encrypted,
+//!   bound to this machine. (Per-user DPAPI can't be used: an SSH login with a key never unlocks
+//!   it, so `ncmd remote …` over SSH would fail.)
+//! - Linux: ~/.config/ncmd/remote.json, mode 0600 (the derived secrets, never the password).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
@@ -14,9 +17,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use ncmd_proto as proto;
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{HLOCAL, LocalFree};
-use windows::Win32::Security::Cryptography::*;
-use windows::core::PCWSTR;
 
 #[derive(Serialize, Deserialize, Default)]
 struct Config {
@@ -30,7 +30,7 @@ struct Config {
 }
 
 fn path() -> Result<PathBuf> {
-    Ok(std::env::var_os("APPDATA").map(PathBuf::from).context("%APPDATA% not set")?.join("ncmd").join("remote.json"))
+    Ok(ncmd_client::config_dir()?.join("remote.json"))
 }
 
 fn load() -> Config {
@@ -47,12 +47,27 @@ fn load() -> Config {
 fn save(c: &Config) -> Result<()> {
     let p = path()?;
     std::fs::create_dir_all(p.parent().unwrap())?;
-    std::fs::write(&p, serde_json::to_string_pretty(c)?).with_context(|| format!("write {}", p.display()))
+    let text = serde_json::to_string_pretty(c)?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // written owner-only from the start, and tightened if an older file was readable
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&p).with_context(|| format!("write {}", p.display()))?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        return f.write_all(text.as_bytes()).with_context(|| format!("write {}", p.display()));
+    }
+    #[cfg(windows)]
+    std::fs::write(&p, text).with_context(|| format!("write {}", p.display()))
 }
 
-// ------------------------------------------------------------------ DPAPI
+// ------------------------------------------------------------------ secrets at rest
 
+#[cfg(windows)]
 fn dpapi(data: &[u8], protect: bool) -> Result<Vec<u8>> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Cryptography::*;
+    use windows::core::PCWSTR;
     unsafe {
         let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
         let mut out = CRYPT_INTEGER_BLOB::default();
@@ -70,16 +85,39 @@ fn dpapi(data: &[u8], protect: bool) -> Result<Vec<u8>> {
     }
 }
 
+#[cfg(windows)]
 fn seal(s: &proto::Secret) -> Result<String> {
     Ok(proto::to_hex(&dpapi(s, true)?))
 }
 
+#[cfg(windows)]
 fn unseal(h: &str) -> Option<proto::Secret> {
     dpapi(&proto::from_hex(h).ok()?, false).ok()?.try_into().ok()
 }
 
+/// Linux: the file itself is the protection (0600 in the user's home, like ~/.ssh keys).
+#[cfg(unix)]
+fn seal(s: &proto::Secret) -> Result<String> {
+    Ok(proto::to_hex(s))
+}
+
+#[cfg(unix)]
+fn unseal(h: &str) -> Option<proto::Secret> {
+    proto::from_hex(h).ok()?.try_into().ok()
+}
+
 fn display_name(c: &Config) -> String {
-    c.name.clone().unwrap_or_else(|| std::env::var("COMPUTERNAME").unwrap_or_else(|_| "windows-pc".into()))
+    c.name.clone().unwrap_or_else(computer_name)
+}
+
+#[cfg(windows)]
+fn computer_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "windows-pc".into())
+}
+
+#[cfg(unix)]
+fn computer_name() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_string()).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "linux-pc".into())
 }
 
 fn identity(c: &Config) -> proto::ServerIdentity {
@@ -95,9 +133,12 @@ fn identity(c: &Config) -> proto::ServerIdentity {
 
 // ------------------------------------------------------------------ firewall
 
+#[cfg(windows)]
 const RULE_TCP: &str = "ncmd remote (TCP 47800)";
+#[cfg(windows)]
 const RULE_UDP: &str = "ncmd remote discovery (UDP 47801)";
 
+#[cfg(windows)]
 fn netsh(args: &[&str]) -> bool {
     use std::os::windows::process::CommandExt;
     std::process::Command::new("netsh")
@@ -107,10 +148,12 @@ fn netsh(args: &[&str]) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+#[cfg(windows)]
 fn firewall_present() -> bool {
     netsh(&["advfirewall", "firewall", "show", "rule", &format!("name={RULE_TCP}")])
 }
 
+#[cfg(windows)]
 /// Inbound allow rules for the local subnet only. Needs elevation. Without them Windows would pop
 /// up "allow access?" the first time the agent listens.
 fn firewall(on: bool) -> Result<()> {
@@ -132,6 +175,48 @@ fn firewall(on: bool) -> Result<()> {
     Ok(())
 }
 
+/// Linux: ncmd doesn't change firewall rules itself (that needs root); if ufw or firewalld is
+/// active, say what to run. "Present" = nothing known to block the ports.
+#[cfg(unix)]
+fn firewall_present() -> bool {
+    active_firewall().is_none()
+}
+
+#[cfg(unix)]
+fn active_firewall() -> Option<&'static str> {
+    ["ufw", "firewalld"].into_iter().find(|s| std::process::Command::new("systemctl").args(["is-active", "--quiet", s]).status().is_ok_and(|st| st.success()))
+}
+
+/// The LAN this PC is on, e.g. "192.168.1.0/24" (the kernel route of the default interface).
+#[cfg(unix)]
+fn local_subnet() -> Option<String> {
+    let o = std::process::Command::new("ip").args(["-4", "-o", "route", "show", "scope", "link", "proto", "kernel"]).output().ok()?;
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    let dev = std::process::Command::new("ip").args(["-4", "-o", "route", "show", "default"]).output().ok().and_then(|o| {
+        let t = String::from_utf8_lossy(&o.stdout).to_string();
+        let mut it = t.split_whitespace();
+        it.position(|w| w == "dev")?;
+        it.next().map(str::to_string)
+    });
+    let lines: Vec<&str> = text.lines().collect();
+    let pick = dev.as_deref().and_then(|d| lines.iter().find(|l| l.split_whitespace().any(|w| w == d))).or(lines.first())?;
+    pick.split_whitespace().next().map(str::to_string)
+}
+
+#[cfg(unix)]
+fn firewall(on: bool) -> Result<()> {
+    let (t, u) = (proto::TCP_PORT, proto::UDP_PORT);
+    match (active_firewall(), on) {
+        (None, _) => Ok(()),
+        (Some("ufw"), true) => {
+            let net = local_subnet().unwrap_or_else(|| "<your LAN, e.g. 192.168.1.0/24>".into());
+            bail!("ufw is active — allow the LAN once: sudo ufw allow from {net} to any port {t} proto tcp && sudo ufw allow from {net} to any port {u} proto udp")
+        }
+        (Some(_), true) => bail!("firewalld is active — allow the LAN once: sudo firewall-cmd --permanent --add-port={t}/tcp --add-port={u}/udp && sudo firewall-cmd --reload"),
+        (Some(fw), false) => bail!("remove the {fw} rules for ports {t}/{u} if you added them"),
+    }
+}
+
 // ------------------------------------------------------------------ CLI
 
 fn read_secret(prompt: &str) -> Result<String> {
@@ -144,8 +229,11 @@ fn read_secret(prompt: &str) -> Result<String> {
 
 /// Apply changed settings: the agent restarts so its listeners pick them up.
 fn reload_agent() -> String {
-    let exe = crate::install::installed_exe().map_or_else(|| std::env::current_exe().unwrap_or_default(), |p| p);
-    if crate::agent::restart_from(&crate::install::stable_path(&exe)) {
+    #[cfg(windows)]
+    let exe = crate::install::stable_path(&crate::install::installed_exe().map_or_else(|| std::env::current_exe().unwrap_or_default(), |p| p));
+    #[cfg(unix)]
+    let exe = crate::agent::agent_exe();
+    if crate::agent::restart_from(&exe) {
         "agent restarted with the new settings".into()
     } else {
         "the agent isn't running — start it with `ncmd agent start` (remote control needs it)".into()
@@ -170,11 +258,17 @@ pub fn on(password: Option<String>, name: Option<String>) -> Result<()> {
     save(&c)?;
     println!("remote      on: '{}' accepts commands from the LAN (port {})", display_name(&c), proto::TCP_PORT);
     match firewall(true) {
+        #[cfg(windows)]
         Ok(()) => println!("firewall    allowed from the local subnet only"),
+        #[cfg(unix)]
+        Ok(()) => println!("firewall    no ufw / firewalld active — nothing blocks the ports"),
+        #[cfg(windows)]
         Err(e) => println!("firewall    NOT set up: {e:#} — run `ncmd remote on` elevated once"),
+        #[cfg(unix)]
+        Err(e) => println!("firewall    {e:#}"),
     }
     println!("agent       {}", reload_agent());
-    println!("\nOn Linux:   ncmd discover   then   ncmd login {}", display_name(&c));
+    println!("\nOn the other PC:   ncmd discover   then   ncmd login {}", display_name(&c));
     Ok(())
 }
 
@@ -184,8 +278,14 @@ pub fn off() -> Result<()> {
     save(&c)?;
     println!("remote      off");
     match firewall(false) {
+        #[cfg(windows)]
         Ok(()) => println!("firewall    rules removed"),
+        #[cfg(unix)]
+        Ok(()) => {}
+        #[cfg(windows)]
         Err(_) => println!("firewall    rules left in place (remove them from an elevated terminal: `ncmd remote off`)"),
+        #[cfg(unix)]
+        Err(e) => println!("firewall    {e:#}"),
     }
     println!("agent       {}", reload_agent());
     Ok(())
@@ -208,7 +308,7 @@ pub fn password(new: Option<String>, clear: bool) -> Result<()> {
         // a new salt invalidates everything derived from the old password
         c.salt = proto::to_hex(&proto::random_bytes::<16>());
         c.password = Some(seal(&proto::password_secret(&p, &c.salt)?)?);
-        println!("password set — Linux machines need `ncmd login {}` again", display_name(&c));
+        println!("password set — other PCs need `ncmd login {}` again", display_name(&c));
     }
     save(&c)?;
     if c.enabled {
@@ -229,7 +329,7 @@ pub fn key(clear: bool) -> Result<()> {
         c.key = Some(seal(&k)?);
         save(&c)?;
         println!("{}", proto::key_to_text(&k));
-        eprintln!("\nShared key for '{}' — shown only now. On Linux:", display_name(&c));
+        eprintln!("\nShared key for '{}' — shown only now. On the other PC:", display_name(&c));
         eprintln!("  ncmd login {} --key {}", display_name(&c), proto::key_to_text(&k));
         if !c.enabled {
             eprintln!("Remote control is off: `ncmd remote on` to enable it.");
@@ -391,7 +491,7 @@ fn serve_conn(s: TcpStream, me: &proto::ServerIdentity, ip: IpAddr) -> Result<()
         });
     }
     let sink: crate::agent::Sink = Arc::new(Mutex::new(NetSink(tx)));
-    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
     let exe = std::env::current_exe()?;
     if let Some(code) = crate::agent::run_command(&exe, &req.args, home.as_deref(), req.stdin, sink.clone(), gone)? {
         sink.lock().unwrap().frame(proto::EXIT, &code.to_le_bytes())?;

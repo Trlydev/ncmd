@@ -14,13 +14,44 @@ struct Ex {
     nircmd: &'static [&'static str],
     /// Shown when looked up by NirCmd name: what's different.
     note: &'static str,
+    /// Example written for one OS (e.g. `exec notepad.exe`): shown only there.
+    flavor: Flavor,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Flavor {
+    Any,
+    Win,
+    Linux,
 }
 
 const fn ex(topic: &'static str, cmd: &'static str, desc: &'static str) -> Ex {
-    Ex { topic, cmd, desc, nircmd: &[], note: "" }
+    Ex { topic, cmd, desc, nircmd: &[], note: "", flavor: Flavor::Any }
 }
 const fn nx(topic: &'static str, cmd: &'static str, desc: &'static str, nircmd: &'static [&'static str], note: &'static str) -> Ex {
-    Ex { topic, cmd, desc, nircmd, note }
+    Ex { topic, cmd, desc, nircmd, note, flavor: Flavor::Any }
+}
+impl Ex {
+    /// A Windows-flavored example (its Linux counterpart is a separate entry).
+    const fn win(self) -> Ex {
+        Ex { flavor: Flavor::Win, ..self }
+    }
+    const fn linux(self) -> Ex {
+        Ex { flavor: Flavor::Linux, ..self }
+    }
+}
+
+/// Commands that exist only on Windows. On Linux they explain how to run them on a Windows PC
+/// (`ncmd @<pc> …`), and help lists them at the bottom in that form.
+const WINDOWS_ONLY: &[&str] = &["reg", "refresh", "screensaver", "exec --as", "win click-button", "win send-msg", "win post-msg", "win flash", "shell --set-default"];
+
+fn windows_only(cmd: &str) -> bool {
+    WINDOWS_ONLY.iter().any(|w| cmd == *w || cmd.starts_with(&format!("{w} "))) || (cmd.starts_with("shortcut ") && cmd.contains("--hotkey"))
+}
+
+/// Does this example work on the OS we run on?
+fn here(e: &Ex) -> bool {
+    if cfg!(windows) { e.flavor != Flavor::Linux } else { e.flavor != Flavor::Win && !windows_only(e.cmd) }
 }
 
 const AUDIO: &str = "Audio";
@@ -35,7 +66,7 @@ const DIAG: &str = "Troubleshooting";
 const SETUP: &str = "Setup";
 const SYS: &str = "Registry, services & files";
 const HOTKEYS: &str = "Hotkeys & media";
-const REMOTE: &str = "Remote control (from Linux, no SSH)";
+const REMOTE: &str = "Remote control (other PCs, no SSH)";
 
 /// Topics in overview order, with how many examples the overview shows for each.
 const TOPICS: &[(&str, usize)] =
@@ -81,16 +112,19 @@ static EXAMPLES: &[Ex] = &[
     ex(WIN, "win wait notepad --timeout 5000", "wait for a window to appear"),
     ex(WIN, "win info active", "details about a window (position, process, class)"),
 
-    nx(PROC, "exec notepad.exe", "run a program, open a file or a URL", &["exec", "shexec", "exec2", "execmd"], ""),
-    nx(PROC, "exec --elevate regedit", "run as administrator", &["elevate", "elevatecmd"], ""),
-    nx(PROC, "exec --show hidden backup.bat", "run without a window", &["exec hide"], ""),
+    nx(PROC, "exec notepad.exe", "run a program, open a file or a URL", &["exec", "shexec", "exec2", "execmd"], "").win(),
+    ex(PROC, "exec firefox", "run a program, open a file or a URL").linux(),
+    nx(PROC, "exec --elevate regedit", "run as administrator", &["elevate", "elevatecmd"], "").win(),
+    ex(PROC, "exec --elevate gparted", "run as root (asks through polkit)").linux(),
+    nx(PROC, "exec --show hidden backup.bat", "run without a window", &["exec hide"], "").win(),
     nx(PROC, "proc kill chrome", "force-quit a program (--tree for its children too)", &["killprocess"], "Name with or without .exe, or a process id."),
     nx(PROC, "proc close notepad", "ask a program to close", &["closeprocess"], ""),
     nx(PROC, "proc priority obs high", "change a program's priority", &["setprocesspriority"], ""),
     nx(PROC, "proc suspend game", "freeze a program (proc resume unfreezes it)", &["suspendprocess", "resumeprocess"], ""),
     nx(PROC, "proc affinity game 0-3", "limit a program to some CPUs", &["setprocessaffinity"], "CPU list like 0,2-3 instead of a bit mask."),
     nx(PROC, "exec --as admin2 notepad.exe", "run a program as another user (asks for the password)", &["runas"], ""),
-    ex(PROC, "exec --wait setup.exe", "run and wait; exit code is the program's"),
+    ex(PROC, "exec --wait setup.exe", "run and wait; exit code is the program's").win(),
+    ex(PROC, "exec --wait ./install.sh", "run and wait; exit code is the program's").linux(),
     ex(PROC, "proc list", "list running processes"),
     ex(PROC, "proc wait-close setup --timeout 60000", "wait until a program exits"),
 
@@ -115,7 +149,8 @@ static EXAMPLES: &[Ex] = &[
 
     nx(SYS, "reg set HKCU\\Software\\MyApp Count 5 --type dword", "write a registry value", &["regsetval"], "Types: sz (default), expand, dword, qword, multi, binary."),
     nx(SYS, "reg get HKCU\\Software\\MyApp Count", "read a registry value (no value name = list the key)", &[], ""),
-    nx(SYS, "service restart spooler", "restart a service (start, stop, pause …)", &["service"], "Name or display name; waits until the service is up. Needs an elevated terminal."),
+    nx(SYS, "service restart spooler", "restart a service (start, stop, pause …)", &["service"], "Name or display name; waits until the service is up. Needs an elevated terminal.").win(),
+    ex(SYS, "service restart cups", "restart a systemd service (start, stop, status …)").linux(),
     nx(SYS, "shortcut notepad.exe desktop", "create a shortcut (desktop, startmenu, startup, a folder)", &["urlshortcut"], "A URL target makes a .url web shortcut."),
     nx(SYS, "recycle old.txt", "move files to the recycle bin", &["moverecyclebin"], ""),
     nx(SYS, "ini set app.ini General Theme dark", "write an INI file value", &["inisetval"], ""),
@@ -123,7 +158,8 @@ static EXAMPLES: &[Ex] = &[
     nx(SYS, "reg open HKLM\\SOFTWARE\\Microsoft", "open regedit at a key", &["regedit"], ""),
     nx(SYS, "ini get app.ini General Theme", "read an INI value (exit 1 if missing)", &[], ""),
     nx(SYS, "ini del app.ini General Theme", "delete an INI key (no key = the whole section)", &["inidelsec"], ""),
-    nx(SYS, "service startup wsearch disabled", "change how a service starts", &[], ""),
+    nx(SYS, "service startup wsearch disabled", "change how a service starts", &[], "").win(),
+    ex(SYS, "service startup bluetooth disabled", "change whether a service starts at boot").linux(),
     nx(SYS, "service list --running", "list services", &[], ""),
     nx(SYS, "shortcut --ncmd \"vol mute\" desktop --hotkey ctrl+alt+m", "a desktop shortcut / hotkey that runs an ncmd command", &["cmdshortcutkey"], ""),
     nx(SYS, "file time report.docx --modified \"2026-12-16 15:30\"", "change a file's dates (no option = show them)", &["setfiletime", "setfilefoldertime"], "Times are local: now, 2026-12-16, \"2026-12-16 15:30\"; works on folders too."),
@@ -161,9 +197,10 @@ static EXAMPLES: &[Ex] = &[
     nx(SCRIPT, "script tasks.txt", "run commands from a file, one per line", &["script"], ""),
     ex(SCRIPT, "win list --json", "machine-readable output for any list/query"),
 
-    ex(REMOTE, "remote on --password <something>", "let the Linux `ncmd` control this PC over the LAN"),
+    ex(REMOTE, "remote on --password <something>", "let other PCs' ncmd (Linux or Windows) control this one over the LAN"),
     ex(REMOTE, "remote key", "make a shared key instead of / besides a password"),
-    ex(REMOTE, "shell \"Get-Process | select -first 5\"", "run a shell command and see its output (works from Linux)"),
+    ex(REMOTE, "shell \"Get-Process | select -first 5\"", "run a shell command and see its output (works remotely)").win(),
+    ex(REMOTE, "shell \"df -h | head -5\"", "run a shell command and see its output (works remotely)").linux(),
     ex(REMOTE, "discover", "find PCs on the LAN with remote control on"),
     ex(REMOTE, "login gamingpc", "log in to another PC once (asks its password; --key for a shared key)"),
     ex(REMOTE, "@gamingpc vol mute", "run any command on a PC you logged in to"),
@@ -172,6 +209,7 @@ static EXAMPLES: &[Ex] = &[
     ex(REMOTE, "remote status", "on? listening? firewall? which login methods?"),
     ex(REMOTE, "remote off", "stop accepting commands from the LAN"),
     ex(REMOTE, "shell --set-default cmd", "pick the shell (default: PowerShell 7, then 5.1, then cmd)"),
+    ex(REMOTE, "@linuxbox win list", "Windows and Linux PCs control each other the same way"),
     ex(SETUP, "install", "put ncmd on PATH; makes it work over SSH too (no prompts)"),
     ex(SETUP, "uninstall", "remove everything install set up"),
     ex(SETUP, "agent status", "is the desktop agent (used by SSH sessions) running?"),
@@ -181,7 +219,7 @@ static EXAMPLES: &[Ex] = &[
 
     ex(DIAG, "diag", "system info to paste into a bug report"),
     ex(DIAG, "log show", "recent runs and errors"),
-    ex(DIAG, "-v vol default headphones", "trace every Windows API step"),
+    ex(DIAG, "-v vol default headphones", "trace every step"),
 ];
 
 /// NirCmd commands without an ncmd equivalent yet.
@@ -269,19 +307,33 @@ fn enable_vt() -> bool {
 
 pub fn overview() {
     let o = Out::new();
-    println!("{} — control Windows from the command line (a modern NirCmd)\n", o.head("ncmd"));
+    let what = if cfg!(windows) { "Windows" } else { "Linux" };
+    println!("{} — control {what} (and your other PCs) from the command line (a modern NirCmd)\n", o.head("ncmd"));
     for &(topic, n) in TOPICS {
         println!("{}", o.head(&topic.to_uppercase()));
-        for e in EXAMPLES.iter().filter(|e| e.topic == topic).take(n) {
+        for e in EXAMPLES.iter().filter(|e| e.topic == topic && here(e)).take(n) {
             o.example(e);
         }
         println!();
     }
+    other_os_section(&o);
     println!("{}", o.head("MORE HELP"));
     println!("  {}{}every option of a command", o.cmd("ncmd help win"), " ".repeat(27));
     println!("  {}{}find commands by keyword", o.cmd("ncmd help brightness"), " ".repeat(20));
     println!("  {}{}what to use instead of a NirCmd command", o.cmd("ncmd help setsysvolume"), " ".repeat(18));
     println!("  {}{}all commands and options", o.cmd("ncmd --help"), " ".repeat(29));
+}
+
+/// On Linux: the Windows-only commands, in the form that runs them on a Windows PC.
+fn other_os_section(o: &Out) {
+    if cfg!(windows) {
+        return; // every command works on Windows; Linux PCs run the same ones (`ncmd @<pc> …`)
+    }
+    println!("{}", o.head("WINDOWS ONLY — run on a Windows PC you logged in to"));
+    for e in EXAMPLES.iter().filter(|e| windows_only(e.cmd)) {
+        o.example(&Ex { cmd: Box::leak(format!("@<pc> {}", e.cmd).into_boxed_str()), ..ex(e.topic, e.cmd, e.desc) });
+    }
+    println!();
 }
 
 /// Where a NirCmd command went. `words` are the first one or two args, lowercase.
@@ -377,12 +429,16 @@ pub fn help(topic: &[String]) {
         let prefix = path.join(" ");
         let exs: Vec<&Ex> = EXAMPLES
             .iter()
-            .filter(|e| e.cmd == prefix || e.cmd.starts_with(&format!("{prefix} ")))
+            .filter(|e| (e.cmd == prefix || e.cmd.starts_with(&format!("{prefix} "))) && (here(e) || (windows_only(e.cmd) && e.flavor != Flavor::Linux)))
             .collect();
         if !exs.is_empty() {
             println!("{}", o.head("Examples:"));
             for e in exs {
-                o.example(e);
+                if here(e) {
+                    o.example(e);
+                } else {
+                    o.example(&Ex { cmd: Box::leak(format!("@<pc> {}", e.cmd).into_boxed_str()), ..ex(e.topic, e.cmd, "Windows only: runs on a Windows PC") });
+                }
             }
         }
         return;
@@ -402,6 +458,7 @@ pub fn help(topic: &[String]) {
     let words: Vec<String> = topic.iter().map(|w| w.to_lowercase()).collect();
     let hits: Vec<&Ex> = EXAMPLES
         .iter()
+        .filter(|e| here(e))
         .filter(|e| {
             let hay = format!("{} {} {} {}", e.cmd, e.desc, e.topic, e.nircmd.join(" ")).to_lowercase();
             words.iter().all(|w| hay.contains(w.as_str()))
