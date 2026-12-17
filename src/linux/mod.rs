@@ -6,6 +6,7 @@ pub mod extras;
 pub mod desktop;
 pub mod files;
 pub mod input;
+pub mod look;
 pub mod media;
 pub mod power;
 pub mod process;
@@ -61,6 +62,9 @@ fn needs_desktop(cmd: &Cmd) -> bool {
             | Cmd::Lock
             | Cmd::Workspace { .. }
             | Cmd::Dnd { .. }
+            | Cmd::Bluetooth { .. }
+            | Cmd::DarkMode { .. }
+            | Cmd::Wallpaper { .. }
             | Cmd::NightLight { .. }
             | Cmd::Drive(_)
             | Cmd::Unlock
@@ -594,6 +598,9 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
         }
         Cmd::Workspace { name: None, window: Some(_), .. } => bail!("say which workspace: ncmd workspace 3 --move active"),
         Cmd::Dnd { state } => println!("{}", extras::dnd(state)?),
+        Cmd::Bluetooth { state } => println!("{}", look::bluetooth(state)?),
+        Cmd::DarkMode { state } => println!("{}", look::dark_mode(state)?),
+        Cmd::Wallpaper { image, fit, monitor } => println!("{}", look::wallpaper(image.as_deref(), fit, monitor)?),
         Cmd::NightLight { value } => eprintln!("{}", extras::night_light(&value)?),
         Cmd::Drive(d) => match d {
             DriveCmd::List => {

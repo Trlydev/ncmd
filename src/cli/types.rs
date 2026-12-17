@@ -108,3 +108,18 @@ pub enum Startup {
     #[value(alias = "off")]
     Disabled,
 }
+
+/// How a wallpaper fills the screen.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum, Default)]
+pub enum Fit {
+    /// Cover the screen, cropping what doesn't fit
+    #[default]
+    Fill,
+    /// Whole picture visible, bars where it doesn't fit
+    Fit,
+    Stretch,
+    Center,
+    Tile,
+    /// One picture across all monitors (Windows)
+    Span,
+}

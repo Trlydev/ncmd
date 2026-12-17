@@ -123,6 +123,25 @@ pub enum Cmd {
         #[arg(long, requires = "window")]
         follow: bool,
     },
+    /// Bluetooth on / off / toggle; nothing = show
+    Bluetooth {
+        #[arg(value_enum)]
+        state: Option<Toggle>,
+    },
+    /// Dark mode on / off / toggle; nothing = show
+    DarkMode {
+        #[arg(value_enum)]
+        state: Option<Toggle>,
+    },
+    /// Set the desktop wallpaper: `ncmd wallpaper beach.jpg` (no image: show the current one)
+    Wallpaper {
+        image: Option<String>,
+        #[arg(long, value_enum, default_value = "fill")]
+        fit: types::Fit,
+        /// Only this monitor (index from `ncmd monitor list`)
+        #[arg(long, short)]
+        monitor: Option<usize>,
+    },
     /// Do-not-disturb for notifications (Linux): on / off / toggle; nothing = show
     Dnd {
         #[arg(value_enum)]

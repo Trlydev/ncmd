@@ -73,6 +73,9 @@ fn needs_desktop(c: &Cmd) -> bool {
     matches!(
         c,
         Cmd::Win(_)
+            | Cmd::Bluetooth { .. }
+            | Cmd::DarkMode { .. }
+            | Cmd::Wallpaper { .. }
             | Cmd::Exec(_)
             | Cmd::Play { .. }
             | Cmd::Media(_)
@@ -204,6 +207,9 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
             }
         },
         Cmd::Help { topic } => help::help(&topic),
+        Cmd::Bluetooth { state } => println!("{}", crate::win::desktop::look::bluetooth(state)?),
+        Cmd::DarkMode { state } => println!("{}", crate::win::desktop::look::dark_mode(state)?),
+        Cmd::Wallpaper { image, fit, monitor } => println!("{}", crate::win::desktop::look::wallpaper(image.as_deref(), fit, monitor)?),
         Cmd::Workspace { .. } => return Err(linux_only("workspace", args)),
         Cmd::Dnd { .. } => return Err(linux_only("dnd", args)),
         Cmd::NightLight { .. } => return Err(linux_only("night-light", args)),
