@@ -74,6 +74,8 @@ fn needs_desktop(c: &Cmd) -> bool {
         c,
         Cmd::Win(_)
             | Cmd::Workspace { .. }
+            | Cmd::Dnd { .. }
+            | Cmd::NightLight { .. }
             | Cmd::Logoff { .. }
             | Cmd::Bluetooth { .. }
             | Cmd::DarkMode { .. }
@@ -250,8 +252,8 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
             crate::win::desktop::vdesk::move_window(w, &n, follow)?;
         }
         Cmd::Workspace { name: None, window: Some(_), .. } => bail!("say which desktop: ncmd workspace 2 --move active"),
-        Cmd::Dnd { .. } => return Err(linux_only("dnd", args)),
-        Cmd::NightLight { .. } => return Err(linux_only("night-light", args)),
+        Cmd::Dnd { state } => println!("{}", crate::win::desktop::look::dnd(state)?),
+        Cmd::NightLight { value } => eprintln!("{}", crate::win::desktop::look::night_light(&value)?),
         Cmd::Drive(_) => return Err(linux_only("drive", args)),
         Cmd::Unlock => {
             let pw = ncmd_client::secret_for(args, "this PC")?.context("no password given")?;

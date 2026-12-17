@@ -114,29 +114,9 @@ fn spawn_ours(prog: &str, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// RGB multipliers for a colour temperature (Tanner Helland's approximation), 0..1.
-fn rgb_for(kelvin: u32) -> (f64, f64, f64) {
-    let t = kelvin as f64 / 100.0;
-    let r = if t <= 66.0 { 255.0 } else { 329.698_727_446 * (t - 60.0).powf(-0.133_204_759_2) };
-    let g = if t <= 66.0 { 99.470_802_586_1 * t.ln() - 161.119_568_166_1 } else { 288.122_169_528_3 * (t - 60.0).powf(-0.075_514_849_2) };
-    let b = if t >= 66.0 { 255.0 } else if t <= 19.0 { 0.0 } else { 138.517_731_223_1 * (t - 10.0).ln() - 305.044_792_730_7 };
-    let c = |v: f64| (v.clamp(0.0, 255.0) / 255.0).max(0.1);
-    (c(r), c(g), c(b))
-}
-
 /// `value`: a colour temperature (1000-10000 K), "on" (= 4000) or "off".
 pub fn night_light(value: &str) -> Result<String> {
-    let kelvin = match value.to_lowercase().as_str() {
-        "off" | "0" => None,
-        "on" => Some(4000),
-        v => {
-            let k: u32 = v.trim_end_matches(['k', 'K']).parse().map_err(|_| anyhow::anyhow!("give a temperature like 4000 (warmer = lower), or on / off"))?;
-            if !(1000..=10000).contains(&k) {
-                bail!("use 1000 – 10000 K (6500 is neutral, 3000 very warm)");
-            }
-            Some(k)
-        }
-    };
+    let kelvin = crate::util::parse_kelvin(value)?;
     use super::wm::{Wm, detect};
     match detect() {
         Wm::Hyprland => {
@@ -162,7 +142,7 @@ pub fn night_light(value: &str) -> Result<String> {
             }
         }
         Wm::X11 => {
-            let (r, g, b) = kelvin.map_or((1.0, 1.0, 1.0), rgb_for);
+            let (r, g, b) = kelvin.map_or((1.0, 1.0, 1.0), crate::util::kelvin_rgb);
             for m in super::wm::monitors()? {
                 sys::run("xrandr", &["--output", &m.device, "--gamma", &format!("{r:.3}:{g:.3}:{b:.3}")])?;
             }

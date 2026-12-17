@@ -7,6 +7,7 @@ use windows::Win32::UI::Shell::{DESKTOP_WALLPAPER_POSITION, DWPOS_CENTER, DWPOS_
 use windows::Win32::UI::WindowsAndMessaging::{HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE};
 use windows::core::{HSTRING, PCWSTR, w};
 
+
 use crate::cli::types::{Fit, RegType};
 use crate::util::Toggle;
 
@@ -104,4 +105,94 @@ pub fn bluetooth(state: Option<Toggle>) -> Result<String> {
         bail!("Windows refused to switch Bluetooth ({res:?}) — airplane mode on?");
     }
     Ok(format!("bluetooth {}", if want { "on" } else { "off" }))
+}
+
+// ------------------------------------------------------------------ do not disturb
+
+/// Windows' Do-not-disturb (Focus) via the QuietHoursSettings service in Explorer — the switch the
+/// notification centre uses. Undocumented but stable since Windows 10 (the same profiles exist).
+pub fn dnd(state: Option<Toggle>) -> Result<String> {
+    use std::ffi::c_void;
+    use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoTaskMemFree};
+    use windows::core::{GUID, HRESULT, IUnknown, Interface, PWSTR};
+    const CLSID: GUID = GUID::from_u128(0xF53321FA_34F8_4B7F_B9A3_361877CB94CF);
+    const IID: GUID = GUID::from_u128(0x6BFF4732_81EC_4FFB_AE67_B6C1BC29631F);
+    const OFF: &str = "Microsoft.QuietHoursProfile.Unrestricted";
+    const ON: &str = "Microsoft.QuietHoursProfile.PriorityOnly";
+    unsafe {
+        let unk: IUnknown = CoCreateInstance(&CLSID, None, CLSCTX_LOCAL_SERVER).context("the quiet-hours service (Windows 10 / 11 only)")?;
+        let mut p: *mut c_void = std::ptr::null_mut();
+        unk.query(&IID, &mut p).ok().context("quiet-hours settings interface")?;
+        let vt = *(p as *const *const usize);
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vt.add(2));
+        let get: unsafe extern "system" fn(*mut c_void, *mut PWSTR) -> HRESULT = std::mem::transmute(*vt.add(3));
+        let put: unsafe extern "system" fn(*mut c_void, PCWSTR) -> HRESULT = std::mem::transmute(*vt.add(4));
+        let r = (|| -> Result<String> {
+            let mut cur = PWSTR::null();
+            get(p, &mut cur).ok().context("read do-not-disturb")?;
+            let profile = cur.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(cur.0 as *const c_void));
+            let on = !profile.is_empty() && profile != OFF;
+            let Some(st) = state else {
+                return Ok(format!("do-not-disturb is {}", if on { "on" } else { "off" }));
+            };
+            let want = st.apply(on);
+            let target = crate::util::h(if want { ON } else { OFF });
+            put(p, PCWSTR(target.as_ptr())).ok().context("switch do-not-disturb")?;
+            Ok(format!("do-not-disturb {}", if want { "on" } else { "off" }))
+        })();
+        release(p);
+        r
+    }
+}
+
+// ------------------------------------------------------------------ night light
+
+/// A warm colour ramp on every screen (like f.lux). Windows' own Night light has no API and its
+/// stored settings differ between builds, so it isn't touched. Windows refuses ramps that are too
+/// far from neutral: then the warmest accepted one is used.
+pub fn night_light(value: &str) -> Result<String> {
+    use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
+    use windows::Win32::UI::ColorSystem::SetDeviceGammaRamp;
+    let kelvin = crate::util::parse_kelvin(value)?;
+    let ramp = |k: Option<u32>| -> Vec<u16> {
+        let (r, g, b) = k.map_or((1.0, 1.0, 1.0), crate::util::kelvin_rgb);
+        let mut v = vec![0u16; 768];
+        for i in 0..256 {
+            let base = (i * 257) as f64;
+            v[i] = (base * r) as u16;
+            v[256 + i] = (base * g) as u16;
+            v[512 + i] = (base * b) as u16;
+        }
+        v
+    };
+    unsafe {
+        let dc = GetDC(None);
+        let set = |k: Option<u32>| SetDeviceGammaRamp(dc, ramp(k).as_ptr() as *const std::ffi::c_void).as_bool();
+        let result = match kelvin {
+            None => {
+                set(None);
+                Ok("night light off".to_string())
+            }
+            Some(k) if set(Some(k)) => Ok(format!("night light {k} K")),
+            Some(k) => {
+                // warmest Windows accepts
+                let mut best = None;
+                let mut t = k;
+                while t < 6500 {
+                    t += 100;
+                    if set(Some(t)) {
+                        best = Some(t);
+                        break;
+                    }
+                }
+                match best {
+                    Some(b) => Ok(format!("night light {b} K (Windows doesn't allow warmer than that; {k} K was asked)")),
+                    None => Err(anyhow::anyhow!("this display doesn't accept colour ramps (HDR on, or a remote / basic display?)")),
+                }
+            }
+        };
+        ReleaseDC(None, dc);
+        result
+    }
 }
