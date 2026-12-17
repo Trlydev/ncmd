@@ -63,15 +63,24 @@ fn default_name(mic: bool) -> Result<String> {
 
 /// `None` → default device; otherwise a case-insensitive part of its description, or its name.
 fn find(mic: bool, q: Option<&str>) -> Result<Value> {
-    let all = list(mic)?;
     let want = match q {
         None => {
-            let d = default_name(mic)?;
-            return all.into_iter().find(|x| x["name"] == d).with_context(|| format!("default device {d} not found"));
+            // right after login PipeWire may not have picked a default yet ("@DEFAULT_SINK@"): wait a bit
+            for _ in 0..20 {
+                let d = default_name(mic)?;
+                if !d.starts_with('@')
+                    && let Some(x) = list(mic)?.into_iter().find(|x| x["name"] == d)
+                {
+                    return Ok(x);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            bail!("no default {} device yet (is the audio service still starting?)", if mic { "recording" } else { "playback" });
         }
         Some(q) => q.to_lowercase(),
     };
-    all.into_iter()
+    list(mic)?
+        .into_iter()
         .find(|x| x["name"].as_str() == Some(want.as_str()) || x["description"].as_str().is_some_and(|d| d.to_lowercase().contains(&want)))
         .with_context(|| format!("no active {} device matching '{want}' (see `ncmd vol devices`)", if mic { "recording" } else { "playback" }))
 }

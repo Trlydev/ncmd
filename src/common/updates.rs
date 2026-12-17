@@ -75,7 +75,12 @@ fn print_list(title: &str, items: &[Item]) {
 /// The whole flow. `gather` finds the updates; `install` installs a picked subset (grouped by the
 /// caller by source) and returns a summary per line.
 pub fn run(scope: Scope, opts: &Options, gather: impl FnOnce(Scope) -> Result<(Vec<Item>, Vec<String>)>, install: impl FnOnce(&[Item]) -> Result<Vec<String>>) -> Result<i32> {
-    println!("checking for {}…", if scope == Scope::Drivers { "driver and firmware updates" } else { "updates" });
+    let what = if scope == Scope::Drivers { "driver and firmware updates" } else { "updates" };
+    if opts.json {
+        eprintln!("checking for {what}…"); // stdout stays pure JSON
+    } else {
+        println!("checking for {what}…");
+    }
     let (items, notes) = gather(scope)?;
     let show_notes = || {
         for n in &notes {
