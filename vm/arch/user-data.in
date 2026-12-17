@@ -36,7 +36,7 @@ runcmd:
   - [bash, -c, "pacman-key --init && pacman-key --populate archlinux"]
   - [bash, -c, "pacman -Syu --noconfirm --needed hyprland niri sway foot xorg-xwayland mesa pipewire pipewire-pulse wireplumber wl-clipboard grim playerctl libnotify mako python ttf-dejavu polkit > /var/log/ncmd-packages.log 2>&1"]
   # nice-to-have test apps, one by one so a missing package can't break the rest
-  - [bash, -c, "for p in xdg-desktop-portal xdg-desktop-portal-hyprland zenity mpv mpv-mpris i2c-tools; do pacman -S --noconfirm --needed $p >> /var/log/ncmd-packages.log 2>&1 || echo \"skipped $p\" >> /var/log/ncmd-packages.log; done"]
+  - [bash, -c, "for p in xdg-desktop-portal xdg-desktop-portal-hyprland zenity mpv mpv-mpris i2c-tools wtype espeak-ng xorg-server-xvfb openbox wmctrl xdotool xclip maim xterm; do pacman -S --noconfirm --needed $p >> /var/log/ncmd-packages.log 2>&1 || echo \"skipped $p\" >> /var/log/ncmd-packages.log; done"]
   - [bash, -c, "mkdir -p /home/ncmd/.config && echo hyprland > /home/ncmd/.config/ncmd-session && chown -R ncmd:ncmd /home/ncmd/.config"]
   - [bash, -c, "echo 'KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\", OPTIONS+=\"static_node=uinput\"' > /etc/udev/rules.d/60-ncmd-uinput.rules && echo uinput > /etc/modules-load.d/uinput.conf"]
   - [bash, -c, "touch /var/lib/ncmd-setup-done && systemctl daemon-reload && reboot"]

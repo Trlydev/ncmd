@@ -235,6 +235,15 @@ fn reload_agent() -> String {
     let exe = crate::agent::agent_exe();
     if crate::agent::restart_from(&exe) {
         "agent restarted with the new settings".into()
+    } else if cfg!(unix) {
+        // Linux: start it (in the desktop session, also from SSH)
+        #[cfg(unix)]
+        return match crate::agent::start() {
+            Ok(m) => m,
+            Err(e) => format!("the agent isn't running and couldn't be started: {e:#}"),
+        };
+        #[cfg(windows)]
+        unreachable!()
     } else {
         "the agent isn't running — start it with `ncmd agent start` (remote control needs it)".into()
     }
@@ -414,7 +423,7 @@ pub fn start_listeners() {
         return;
     }
     let ann = serde_json::to_vec(&me.announce(proto::TCP_PORT)).unwrap_or_default();
-    std::thread::spawn(move || match UdpSocket::bind(("0.0.0.0", proto::UDP_PORT)) {
+    std::thread::spawn(move || match retry_bind(|| UdpSocket::bind(("0.0.0.0", proto::UDP_PORT))) {
         Ok(sock) => {
             let mut buf = [0u8; 64];
             while let Ok((n, from)) = sock.recv_from(&mut buf) {
@@ -428,7 +437,7 @@ pub fn start_listeners() {
     });
     let me2 = me.clone();
     std::thread::spawn(move || {
-        let l = match TcpListener::bind(("0.0.0.0", proto::TCP_PORT)) {
+        let l = match retry_bind(|| TcpListener::bind(("0.0.0.0", proto::TCP_PORT))) {
             Ok(l) => l,
             Err(e) => {
                 error!("remote: can't listen on port {}: {e} (another user's agent?)", proto::TCP_PORT);
@@ -446,6 +455,20 @@ pub fn start_listeners() {
             });
         }
     });
+}
+
+/// During an agent restart the old agent holds the ports for a moment longer: retry for 5 s.
+fn retry_bind<T>(f: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut tries = 0;
+    loop {
+        match f() {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            r => return r,
+        }
+    }
 }
 
 fn serve_conn(s: TcpStream, me: &proto::ServerIdentity, ip: IpAddr) -> Result<()> {

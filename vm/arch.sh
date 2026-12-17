@@ -7,6 +7,7 @@
 #   vm/arch.sh run <cmd…>          command inside the graphical session (WAYLAND_DISPLAY etc. set)
 #   vm/arch.sh session hyprland|niri|sway   switch the compositor (restarts the session)
 #   vm/arch.sh deploy              build the Linux ncmd and copy it to ~/.local/bin
+#   vm/arch.sh test [filter]       deploy, then run the Linux smoke test (vm/arch/smoke.sh)
 #   vm/arch.sh shot [file.png]     screenshot of the VM display
 #   vm/arch.sh snap <name> | revert <name> | snaps
 set -euo pipefail
@@ -80,6 +81,7 @@ deploy)
     vssh 'mv ~/.local/bin/ncmd.new ~/.local/bin/ncmd'
     echo "deployed"
     ;;
+test)   shift; "$0" deploy >/dev/null; exec "$ROOT/vm/arch/smoke.sh" "$@" ;;
 shot)
     f=${2:-$OUT/screen.png}; mkdir -p "$(dirname "$f")"
     virsh screenshot "$DOM" "$f.tmp" >/dev/null
@@ -94,5 +96,5 @@ snap)   [[ -n ${2:-} ]] || die "snap <name>"
         fi ;;
 revert) [[ -n ${2:-} ]] || die "revert <name>"; virsh snapshot-revert "$DOM" "$2" ;;
 snaps)  virsh snapshot-list "$DOM" --tree ;;
-*)      sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+*)      sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
