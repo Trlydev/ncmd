@@ -1,6 +1,6 @@
 [package]
 name = "ncmd"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 description = "Control Windows and Linux from the command line — a modern NirCmd, written in Rust"
 license = "MIT"

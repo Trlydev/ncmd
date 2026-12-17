@@ -73,7 +73,7 @@ a Windows PC (`ncmd @<pc> reg …`). Typing one on Linux says the same instead o
 | Brightness, monitor input | DDC/CI over `/dev/i2c-*`; laptop panels through logind | `i2c` group + `i2c-dev` module for external monitors |
 | Power, lock | systemd / logind | |
 | `ncmd unlock` | checks your password with PAM, then unlocks (logind, or types it into hyprlock / swaylock …), on any keyboard layout | asks for the password **every time**; never stored |
-| Workspaces, `win float` / `win pin` | Hyprland, niri, sway IPC; X11 via EWMH | |
+| Workspaces, `win float` / `win pin` | Hyprland, niri, sway IPC; X11 via EWMH | `win float` is the one Linux-only command (Windows has no tiling) |
 | `dnd`, `night-light`, `drive` | mako / swaync / dunst / GNOME; hyprsunset / wlsunset / xrandr; udisks | |
 | Hotkeys | Hyprland / sway key binds; elsewhere the agent watches the keyboard | the latter: `input` group |
 | Dialogs, notifications, speech | `zenity`/`kdialog`, freedesktop notifications, `spd-say`/`espeak-ng` | |
@@ -238,6 +238,8 @@ Typing a NirCmd command by mistake (`ncmd setsysvolume 32768`) prints the ncmd e
 | — | `ncmd agent autostart off` — don't start the agent at logon |
 | — | `ncmd dark-mode toggle`, `ncmd wallpaper beach.jpg` (`--fit`, `-m 1`), `ncmd bluetooth off` |
 | — | `ncmd admin <command>` — as administrator without a prompt (Windows, opt-in service) |
+| — | `ncmd workspace` (virtual desktops: list, `workspace 2`, `--move active`), `ncmd win pin active on` (all desktops; switching / moving / pinning need Windows 11 24H2+) |
+| — | `ncmd dnd on` (Do not disturb), `ncmd night-light 4000` (a warm colour ramp like f.lux; Windows limits how warm), `ncmd drive list / eject` (USB; `mount` / `unmount` = drive letter, elevated) |
 | `wait 500` | `ncmd wait 500` |
 | `script file.ncl` | `ncmd script file.txt` |
 | `loop 5 1000 …` | `ncmd repeat 5 --interval 1000 -- key volup` |
