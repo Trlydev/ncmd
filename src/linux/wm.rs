@@ -270,16 +270,19 @@ fn x11_windows() -> Result<Vec<Win>> {
             let pid: u32 = f[2].parse().unwrap_or(0);
             let class = f[7].split('.').next_back().unwrap_or("").to_string();
             let title = f.get(9..).map(|t| t.join(" ")).unwrap_or_default();
+            // wmctrl gives the inner window; add the window manager's frame (border + title bar)
+            // so x/y/width/height are the visible frame, like on Windows
+            let (l, r, t, b) = frame_extents(id);
             Some(Win {
                 hwnd: format!("0x{id:x}"),
                 pid,
                 process: process_name(pid),
                 class,
                 title,
-                x: f[3].parse().unwrap_or(0),
-                y: f[4].parse().unwrap_or(0),
-                width: f[5].parse().unwrap_or(0),
-                height: f[6].parse().unwrap_or(0),
+                x: f[3].parse::<i32>().unwrap_or(0) - l,
+                y: f[4].parse::<i32>().unwrap_or(0) - t,
+                width: f[5].parse::<i32>().unwrap_or(0) + l + r,
+                height: f[6].parse::<i32>().unwrap_or(0) + t + b,
                 visible: f[1] != "-1",
                 minimized: false,
                 maximized: false,
@@ -289,6 +292,17 @@ fn x11_windows() -> Result<Vec<Win>> {
             })
         })
         .collect())
+}
+
+/// (left, right, top, bottom) frame sizes from _NET_FRAME_EXTENTS (0s if unknown).
+fn frame_extents(id: u64) -> (i32, i32, i32, i32) {
+    sys::run("xprop", &["-id", &format!("0x{id:x}"), "_NET_FRAME_EXTENTS"])
+        .ok()
+        .and_then(|s| {
+            let v: Vec<i32> = s.split('=').nth(1)?.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            (v.len() == 4).then(|| (v[0], v[1], v[2], v[3]))
+        })
+        .unwrap_or((0, 0, 0, 0))
 }
 
 fn wmctrl(args: &[&str]) -> Result<()> {
@@ -531,8 +545,9 @@ pub fn set_frame_checked(w: &Win, x: Option<i32>, y: Option<i32>, cw: Option<i32
         set_frame(&now, None, None, Some(fw.unwrap_or(now.width)), Some(fh.unwrap_or(now.height)))?;
     }
     let Ok(now) = refresh(w) else { return Ok(()) };
-    if (x.is_some_and(|v| v != now.x)) || (y.is_some_and(|v| v != now.y)) {
-        set_frame(&now, x, y, None, None)?;
+    let (fx, fy) = (fix(x, now.x), fix(y, now.y));
+    if fx.is_some() || fy.is_some() {
+        set_frame(&now, Some(fx.unwrap_or(now.x)), Some(fy.unwrap_or(now.y)), None, None)?;
     }
     Ok(())
 }
