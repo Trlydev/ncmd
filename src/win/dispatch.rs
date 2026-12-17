@@ -73,6 +73,7 @@ fn needs_desktop(c: &Cmd) -> bool {
     matches!(
         c,
         Cmd::Win(_)
+            | Cmd::Workspace { .. }
             | Cmd::Logoff { .. }
             | Cmd::Bluetooth { .. }
             | Cmd::DarkMode { .. }
@@ -233,7 +234,22 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
         Cmd::Bluetooth { state } => println!("{}", crate::win::desktop::look::bluetooth(state)?),
         Cmd::DarkMode { state } => println!("{}", crate::win::desktop::look::dark_mode(state)?),
         Cmd::Wallpaper { image, fit, monitor } => println!("{}", crate::win::desktop::look::wallpaper(image.as_deref(), fit, monitor)?),
-        Cmd::Workspace { .. } => return Err(linux_only("workspace", args)),
+        Cmd::Workspace { name: None, window: None, .. } => {
+            let l = crate::win::desktop::vdesk::list()?;
+            if json {
+                print_json(&l)
+            } else {
+                for w in l {
+                    println!("{} {:<16} {:>2} window{}", if w.active { "*" } else { " " }, w.name, w.windows, if w.windows == 1 { "" } else { "s" });
+                }
+            }
+        }
+        Cmd::Workspace { name: Some(n), window: None, .. } => crate::win::desktop::vdesk::switch(&n)?,
+        Cmd::Workspace { name: Some(n), window: Some(sel), follow } => {
+            let w = window::resolve(&window::parse_sel(&sel)?, false)?[0];
+            crate::win::desktop::vdesk::move_window(w, &n, follow)?;
+        }
+        Cmd::Workspace { name: None, window: Some(_), .. } => bail!("say which desktop: ncmd workspace 2 --move active"),
         Cmd::Dnd { .. } => return Err(linux_only("dnd", args)),
         Cmd::NightLight { .. } => return Err(linux_only("night-light", args)),
         Cmd::Drive(_) => return Err(linux_only("drive", args)),
@@ -345,8 +361,8 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
                 }
                 WinCmd::Flash { t, count } => each(&t, |w| window::flash(w, count)),
                 WinCmd::Top { t, state } => each(&t, |w| window::set_topmost(w, state).map(|_| ())),
-                WinCmd::Float { .. } => return Err(linux_only("win float", args)),
-                WinCmd::Pin { .. } => return Err(linux_only("win pin", args)),
+                WinCmd::Float { .. } => bail!("Windows has no tiling: every window already floats (`win float` is for Linux tiling desktops; ncmd @<pc> win float …)"),
+                WinCmd::Pin { t, state } => each(&t, |w| crate::win::desktop::vdesk::pin(w, state).map(|_| ())),
                 WinCmd::Opacity { t, percent } => each(&t, |w| window::set_opacity(w, percent)),
                 WinCmd::Move { t, x, y } => each(&t, |w| window::set_frame(w, Some(x), Some(y), None, None)),
                 WinCmd::Resize { t, width, height } => {

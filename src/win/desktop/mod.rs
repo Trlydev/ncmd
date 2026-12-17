@@ -5,4 +5,5 @@ pub mod image;
 pub mod look;
 pub mod misc;
 pub mod shell;
+pub mod vdesk;
 pub mod window;

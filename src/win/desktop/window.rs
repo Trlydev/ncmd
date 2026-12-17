@@ -74,11 +74,24 @@ pub fn pid(w: HWND) -> u32 {
     p
 }
 
+/// Hidden by DWM (UWP "ghost" frames …). A window that is only cloaked because it's on another
+/// virtual desktop counts as a real window.
 fn cloaked(w: HWND) -> bool {
     let mut c: u32 = 0;
-    unsafe {
-        DwmGetWindowAttribute(w, DWMWA_CLOAKED, &mut c as *mut u32 as *mut c_void, 4).is_ok() && c != 0
+    let is = unsafe { DwmGetWindowAttribute(w, DWMWA_CLOAKED, &mut c as *mut u32 as *mut c_void, 4).is_ok() && c != 0 };
+    if !is || c != 2 {
+        return is; // 2 = DWM_CLOAKED_SHELL, which is what other virtual desktops use
     }
+    thread_local! {
+        static VDM: Option<windows::Win32::UI::Shell::IVirtualDesktopManager> =
+            unsafe { windows::Win32::System::Com::CoCreateInstance(&windows::Win32::UI::Shell::VirtualDesktopManager, None, windows::Win32::System::Com::CLSCTX_ALL).ok() };
+    }
+    let elsewhere = VDM.with(|m| {
+        m.as_ref().is_some_and(|m| unsafe {
+            m.GetWindowDesktopId(w).is_ok_and(|g| g != windows::core::GUID::zeroed()) && m.IsWindowOnCurrentVirtualDesktop(w).is_ok_and(|b| !b.as_bool())
+        })
+    });
+    !elsewhere
 }
 
 /// Real visible bounds (excludes the invisible resize borders Windows 10/11 add).
