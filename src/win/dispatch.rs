@@ -185,6 +185,10 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
             }
         },
         Cmd::Help { topic } => help::help(&topic),
+        Cmd::Unlock => bail!(
+            "unlocking Windows isn't supported yet: its sign-in screen only takes input from a SYSTEM \
+             service, which ncmd doesn't install (yet). `ncmd unlock` works on Linux PCs (ncmd @<pc> unlock)"
+        ),
         Cmd::Vol(v) => match v {
             VolCmd::Get(d) => {
                 let s = audio::get(d.mic, d.device.as_deref())?;

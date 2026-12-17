@@ -198,13 +198,36 @@ fn run_on(stream: TcpStream, h: &Host, args: Vec<String>, stdin: Option<String>,
     }
 }
 
+/// Commands that need a secret typed by the user each time (`unlock`): asked here, where the user
+/// is typing (hidden), or read as one line when piped. Sent on as the command's stdin, so it is
+/// never part of the command line or a log.
+pub fn secret_for(args: &[String], whose: &str) -> Result<Option<String>> {
+    if args.first().map(String::as_str) != Some("unlock") {
+        return Ok(None);
+    }
+    let pw = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password(format!("Password to unlock {whose}: "))?
+    } else {
+        let mut l = String::new();
+        std::io::BufRead::read_line(&mut std::io::stdin().lock(), &mut l)?;
+        l.trim_end_matches(['\r', '\n']).to_string()
+    };
+    if pw.is_empty() {
+        bail!("no password given");
+    }
+    Ok(Some(pw))
+}
+
 /// Run `args` on `target` (a saved name/id/address) or the default PC. Returns the remote exit code.
 /// `root` (alone) opens an interactive shell instead.
 pub fn run(target: Option<&str>, args: Vec<String>) -> Result<i32> {
     if args.len() == 1 && args[0] == "root" {
         return root(target);
     }
-    let stdin = if args.iter().any(|a| a == "-") && !std::io::stdin().is_terminal() {
+    let secret = secret_for(&args, target.unwrap_or("your default PC"))?;
+    let stdin = if secret.is_some() {
+        secret
+    } else if args.iter().any(|a| a == "-") && !std::io::stdin().is_terminal() {
         let mut s = String::new();
         std::io::stdin().read_to_string(&mut s)?;
         Some(s)

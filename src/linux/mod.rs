@@ -53,6 +53,7 @@ fn needs_desktop(cmd: &Cmd) -> bool {
             | Cmd::Brightness(_)
             | Cmd::SetDisplay(_)
             | Cmd::Lock
+            | Cmd::Unlock
             | Cmd::Sleep { .. }
             | Cmd::Hibernate { .. }
             | Cmd::Shutdown(_)
@@ -550,6 +551,10 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
             return service::shell(&script, using.as_deref());
         }
         Cmd::Lock => power::lock()?,
+        Cmd::Unlock => {
+            let pw = ncmd_client::secret_for(args, "this PC")?.context("no password given")?;
+            eprintln!("{}", power::unlock(&pw)?);
+        }
         Cmd::Sleep { force } => power::sleep(force)?,
         Cmd::Hibernate { force } => power::hibernate(force)?,
         Cmd::Shutdown(a) => power::exit(power::Exit::Shutdown, a.force, a.delay, a.message.as_deref())?,

@@ -45,13 +45,20 @@ impl Ex {
 /// (`ncmd @<pc> …`), and help lists them at the bottom in that form.
 const WINDOWS_ONLY: &[&str] = &["reg", "refresh", "screensaver", "exec --as", "win click-button", "win send-msg", "win post-msg", "win flash", "shell --set-default"];
 
+/// Commands that exist only on Linux (listed on Windows in `ncmd @<pc> …` form).
+const LINUX_ONLY: &[&str] = &["unlock"];
+
+fn linux_only(cmd: &str) -> bool {
+    LINUX_ONLY.iter().any(|w| cmd == *w || cmd.starts_with(&format!("{w} ")))
+}
+
 fn windows_only(cmd: &str) -> bool {
     WINDOWS_ONLY.iter().any(|w| cmd == *w || cmd.starts_with(&format!("{w} "))) || (cmd.starts_with("shortcut ") && cmd.contains("--hotkey"))
 }
 
 /// Does this example work on the OS we run on?
 fn here(e: &Ex) -> bool {
-    if cfg!(windows) { e.flavor != Flavor::Linux } else { e.flavor != Flavor::Win && !windows_only(e.cmd) }
+    if cfg!(windows) { e.flavor != Flavor::Linux && !linux_only(e.cmd) } else { e.flavor != Flavor::Win && !windows_only(e.cmd) }
 }
 
 const AUDIO: &str = "Audio";
@@ -131,6 +138,7 @@ static EXAMPLES: &[Ex] = &[
     nx(DISP, "monitor off", "turn the screens off", &["monitor"], "monitor off / on / low."),
     nx(DISP, "brightness set 50", "set screen brightness (laptops and external monitors)", &["setbrightness"], "External monitors work too (DDC/CI)."),
     nx(DISP, "lock", "lock the PC", &["lockws"], ""),
+    ex(DISP, "unlock", "unlock the screen (asks for your password every time)"),
     nx(DISP, "sleep", "put the PC to sleep", &["standby"], ""),
     nx(DISP, "shutdown", "shut down (reboot / logoff work the same way)", &["exitwin"], "exitwin poweroff = shutdown, exitwin reboot = reboot, exitwin logoff = logoff; add --force."),
     nx(DISP, "set-display 1920x1080 --hz 144", "change resolution / refresh rate", &["setdisplay"], ""),
@@ -324,13 +332,15 @@ pub fn overview() {
     println!("  {}{}all commands and options", o.cmd("ncmd --help"), " ".repeat(29));
 }
 
-/// On Linux: the Windows-only commands, in the form that runs them on a Windows PC.
+/// The other OS's exclusive commands, in the form that runs them on such a PC.
 fn other_os_section(o: &Out) {
-    if cfg!(windows) {
-        return; // every command works on Windows; Linux PCs run the same ones (`ncmd @<pc> …`)
-    }
-    println!("{}", o.head("WINDOWS ONLY — run on a Windows PC you logged in to"));
-    for e in EXAMPLES.iter().filter(|e| windows_only(e.cmd)) {
+    let (title, only): (&str, fn(&str) -> bool) = if cfg!(windows) {
+        ("LINUX ONLY — run on a Linux PC you logged in to", linux_only)
+    } else {
+        ("WINDOWS ONLY — run on a Windows PC you logged in to", windows_only)
+    };
+    println!("{}", o.head(title));
+    for e in EXAMPLES.iter().filter(|e| only(e.cmd)) {
         o.example(&Ex { cmd: Box::leak(format!("@<pc> {}", e.cmd).into_boxed_str()), ..ex(e.topic, e.cmd, e.desc) });
     }
     println!();
@@ -429,7 +439,7 @@ pub fn help(topic: &[String]) {
         let prefix = path.join(" ");
         let exs: Vec<&Ex> = EXAMPLES
             .iter()
-            .filter(|e| (e.cmd == prefix || e.cmd.starts_with(&format!("{prefix} "))) && (here(e) || (windows_only(e.cmd) && e.flavor != Flavor::Linux)))
+            .filter(|e| (e.cmd == prefix || e.cmd.starts_with(&format!("{prefix} "))) && (here(e) || ((windows_only(e.cmd) || linux_only(e.cmd)) && e.flavor == Flavor::Any)))
             .collect();
         if !exs.is_empty() {
             println!("{}", o.head("Examples:"));
@@ -437,7 +447,8 @@ pub fn help(topic: &[String]) {
                 if here(e) {
                     o.example(e);
                 } else {
-                    o.example(&Ex { cmd: Box::leak(format!("@<pc> {}", e.cmd).into_boxed_str()), ..ex(e.topic, e.cmd, "Windows only: runs on a Windows PC") });
+                    let os = if cfg!(windows) { "Linux" } else { "Windows" };
+                    o.example(&Ex { cmd: Box::leak(format!("@<pc> {}", e.cmd).into_boxed_str()), ..ex(e.topic, e.cmd, Box::leak(format!("{os} only: runs on a {os} PC").into_boxed_str())) });
                 }
             }
         }

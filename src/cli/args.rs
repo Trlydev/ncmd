@@ -127,6 +127,9 @@ pub enum Cmd {
     SetDisplay(SetDisplayArgs),
     /// Lock the workstation
     Lock,
+    /// Unlock the screen: asks for your password every time (never stored); from another PC it's
+    /// asked on your side and sent encrypted. Piped input works too: `… | ncmd unlock`
+    Unlock,
     /// Sleep (handles Modern Standby machines)
     Sleep {
         #[arg(long)]

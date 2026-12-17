@@ -248,7 +248,9 @@ fn send(s: &mut UnixStream, req: &Request) -> Result<()> {
 pub fn relay(args: &[String]) -> Result<i32> {
     let (mut s, pid) = connect()?;
     // `-` means stdin for clip set / script: read it here, the agent's child gets a copy
-    let stdin = if args.iter().any(|a| a == "-") && !std::io::stdin().is_terminal() {
+    let stdin = if let Some(pw) = ncmd_client::secret_for(args, "this PC")? {
+        Some(pw)
+    } else if args.iter().any(|a| a == "-") && !std::io::stdin().is_terminal() {
         let mut t = String::new();
         std::io::stdin().read_to_string(&mut t)?;
         Some(t)

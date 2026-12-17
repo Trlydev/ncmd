@@ -342,6 +342,14 @@ pub fn type_text(text: &str, delay_ms: u64) -> Result<()> {
     if let Some(c) = text.chars().find(|c| char_code(*c).is_none() && *c != '\r') {
         bail!("can't type '{c}' with the virtual keyboard (only ASCII) — install wtype for any text");
     }
+    type_keys(text, delay_ms)
+}
+
+/// Type ASCII text with the kernel virtual keyboard (reaches everything, lock screens included).
+pub fn type_keys(text: &str, delay_ms: u64) -> Result<()> {
+    if text.chars().any(|c| char_code(c).is_none() && c != '\r') {
+        bail!("the virtual keyboard can only type ASCII characters");
+    }
     let mut dev = Device::new()?;
     for c in text.chars().filter(|c| *c != '\r') {
         let (k, shift) = char_code(c).unwrap();

@@ -9,6 +9,88 @@ pub fn lock() -> Result<()> {
     Ok(())
 }
 
+/// Screen lockers ncmd recognizes (their process names).
+const LOCKERS: &[&str] = &["hyprlock", "swaylock", "gtklock", "waylock", "i3lock", "xsecurelock", "slock", "xscreensaver", "light-locker", "physlock"];
+
+fn locker_running() -> Option<String> {
+    std::fs::read_dir("/proc").ok()?.flatten().find_map(|e| {
+        let n = std::fs::read_to_string(e.path().join("comm")).ok()?;
+        let n = n.trim();
+        LOCKERS.contains(&n).then(|| n.to_string())
+    })
+}
+
+/// logind's view: does the session say it's locked? (GNOME / KDE set it; many lockers don't)
+fn locked_hint() -> bool {
+    sys::run("busctl", &["--json=short", "get-property", "org.freedesktop.login1", "/org/freedesktop/login1/session/auto", "org.freedesktop.login1.Session", "LockedHint"])
+        .ok()
+        .and_then(|o| serde_json::from_str::<serde_json::Value>(&o).ok())
+        .is_some_and(|v| v["data"].as_bool() == Some(true))
+}
+
+fn user_name() -> String {
+    unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        if !pw.is_null() && !(*pw).pw_name.is_null() {
+            return std::ffi::CStr::from_ptr((*pw).pw_name).to_string_lossy().to_string();
+        }
+    }
+    std::env::var("USER").unwrap_or_default()
+}
+
+/// Check the password of the user running ncmd with PAM's own helper (it only checks the caller's
+/// own account). None = can't check here (no helper); the lock screen will decide.
+fn password_ok(pw: &str) -> Option<bool> {
+    use std::io::Write;
+    let helper = ["/usr/bin/unix_chkpwd", "/usr/sbin/unix_chkpwd", "/sbin/unix_chkpwd"].into_iter().find(|p| std::path::Path::new(p).exists())?;
+    let mut c = std::process::Command::new(helper)
+        .args([user_name().as_str(), "nullok"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut si = c.stdin.take()?;
+    // pam_unix's format: the password and a NUL
+    let _ = si.write_all(pw.as_bytes());
+    let _ = si.write_all(&[0]);
+    drop(si);
+    Some(c.wait().ok()?.success())
+}
+
+/// Unlock the screen with the user's password (typed by the caller each time; never stored).
+pub fn unlock(password: &str) -> Result<String> {
+    let locker = locker_running();
+    if locker.is_none() && !locked_hint() {
+        return Ok("the screen isn't locked".into());
+    }
+    if password_ok(password) == Some(false) {
+        crate::util::sleep_ms(1500); // like a real login: no fast guessing
+        bail!("wrong password");
+    }
+    // desktops whose lock screen listens to logind (GNOME, KDE, light-locker …)
+    let _ = sys::run("loginctl", &["unlock-session"]);
+    let gone = |ms: u64| {
+        for _ in 0..ms / 100 {
+            if locker_running().is_none() && !locked_hint() {
+                return true;
+            }
+            crate::util::sleep_ms(100);
+        }
+        false
+    };
+    if gone(800) {
+        return Ok("unlocked".into());
+    }
+    // the rest (hyprlock, swaylock …): type the password into the lock screen like a keyboard would
+    let name = locker.unwrap_or_else(|| "the lock screen".into());
+    super::input::type_keys(&format!("{password}\n"), 5).map_err(|e| anyhow::anyhow!("can't type into {name}: {e:#}"))?;
+    if gone(5000) {
+        return Ok("unlocked".into());
+    }
+    bail!("{name} is still locked — the password is right, so its keyboard layout may differ from US (ncmd types US key positions)")
+}
+
 pub fn sleep(force: bool) -> Result<()> {
     sys::run("systemctl", &if force { vec!["suspend", "-i"] } else { vec!["suspend"] })?;
     Ok(())

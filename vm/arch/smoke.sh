@@ -76,6 +76,12 @@ chk "ssh: relay stdin" 0 '^piped$' S 'echo piped | $N clip set - && $N clip get'
 chk "ssh: relay exit code" 3 '' S '$N exec --wait sh -c "exit 3"'
 chk "ssh: hotkey" 0 'hk-ok' S 'rm -f hk; $N hotkey add ctrl+alt+j shell "touch /tmp/hk" >/dev/null && $N key ctrl+alt+j && sleep 1 && test -f hk && echo hk-ok'
 chk "ssh: hotkey removed" 0 'gone' S '$N hotkey remove ctrl+alt+j >/dev/null; rm -f hk; $N key ctrl+alt+j; sleep 1; test -f hk || echo gone'
+chk "unlock: not locked" 0 "isn't locked" S 'echo x | $N unlock'
+S 'mkdir -p ~/.config/hypr; [ -f ~/.config/hypr/hyprlock.conf ] || printf "background {\n  color = rgb(20,20,40)\n}\ninput-field {\n  size = 300, 50\n}\n" > ~/.config/hypr/hyprlock.conf' >/dev/null 2>&1
+R '(hyprlock >/dev/null 2>&1 &); sleep 2' >/dev/null 2>&1
+chk "ssh: unlock wrong password" 1 'wrong password' S 'echo not-the-password | $N unlock'
+chk "ssh: unlock" 0 'unlocked' S 'echo ncmd-test-vm | $N unlock && ! pgrep -x hyprlock'
+chk "ssh: password not logged" 1 '' S 'grep -q ncmd-test-vm ~/.local/state/ncmd/ncmd.log'
 
 # ------------------------------------------------------------------ remote (host → Linux)
 S '$N agent stop' >/dev/null 2>&1
@@ -87,6 +93,8 @@ chk "remote: login" 0 'logged in' H login "$IP" --password "$PW"
 chk "remote: run" 0 'foot' H @smokearch win list
 chk "remote: exit code" 4 '' H @smokearch shell "exit 4"
 chk "remote: stdin + unicode" 0 '^ünï ✓$' bash -c "echo 'ünï ✓' | XDG_CONFIG_HOME=$CFG $LX @smokearch clip set - && XDG_CONFIG_HOME=$CFG $LX @smokearch clip get"
+R '(hyprlock >/dev/null 2>&1 &); sleep 2' >/dev/null 2>&1
+chk "remote: unlock (piped password)" 0 'unlocked' bash -c "echo ncmd-test-vm | XDG_CONFIG_HOME=$CFG $LX @smokearch unlock"
 chk "remote: windows hint" 1 'Windows command' H @smokearch reg get 'HKCU\Software' x
 if want "remote: root"; then
     if out=$(XDG_CONFIG_HOME=$CFG timeout 120 python3 "$ROOT/vm/root_test.py" --linux "$LX" root smokearch 2>&1); then ok "remote: root (interactive shell)"; else bad "remote: root (interactive shell)" "$out"; fi
