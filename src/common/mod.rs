@@ -7,4 +7,5 @@ pub mod agentio;
 pub mod clipsync;
 pub mod monitor_input;
 pub mod remote;
+pub mod updates;
 pub mod util;

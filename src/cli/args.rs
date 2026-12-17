@@ -168,12 +168,21 @@ pub enum Cmd {
     },
     /// Update ncmd to the latest release (checksum-verified; Scoop installs: `scoop update ncmd`)
     Update {
-        /// Only say whether an update exists
+        /// Nothing = ncmd itself; `drivers` = drivers, firmware, kernel; `all` = everything
+        #[arg(value_enum)]
+        what: Option<UpdateWhat>,
+        /// Only list what can be updated
         #[arg(long)]
         check: bool,
-        /// Reinstall even if already up to date
+        /// Reinstall ncmd even if already up to date
         #[arg(long)]
         force: bool,
+        /// Install everything listed without asking
+        #[arg(long, short)]
+        yes: bool,
+        /// Pick without asking: --select "1 3-5"
+        #[arg(long, conflicts_with = "yes")]
+        select: Option<String>,
     },
     /// Let other PCs' ncmd (Linux or Windows) control this PC over the LAN (password or shared key)
     #[command(subcommand)]
@@ -1166,6 +1175,15 @@ pub enum LogCmd {
     Open,
     /// Delete the log
     Clear,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum UpdateWhat {
+    /// Drivers, firmware and the kernel / graphics stack (Linux); driver & firmware updates (Windows)
+    #[value(alias = "driver", alias = "dri")]
+    Drivers,
+    /// Everything: system packages / Windows Update, apps, firmware, ncmd
+    All,
 }
 
 #[derive(Subcommand)]

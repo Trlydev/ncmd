@@ -13,6 +13,7 @@ pub mod process;
 pub mod service;
 pub mod setup;
 pub mod sys;
+pub mod updates;
 pub mod wm;
 pub mod xkb;
 
@@ -705,7 +706,12 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
         Cmd::Wake { target, wait } => return ncmd_client::wake::cmd_wake(&target, wait),
         Cmd::Run { .. } => bail!("`ncmd run` is handled before parsing"),
         Cmd::Install { system, no_agent, agent_only, .. } => return setup::install(system, no_agent, agent_only),
-        Cmd::Update { check, force } => {
+        Cmd::Update { what: Some(w), check, yes, select, .. } => {
+            use crate::common::updates as u;
+            let scope = if w == UpdateWhat::Drivers { u::Scope::Drivers } else { u::Scope::All };
+            return u::run(scope, &u::Options { check, yes, select, json }, updates::gather, updates::install);
+        }
+        Cmd::Update { what: None, check, force, .. } => {
             let r = setup::update(check, force)?;
             // the agent picks up the new version
             if !check && agent::running().is_some() {

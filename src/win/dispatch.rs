@@ -141,7 +141,8 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
         }
         Cmd::Default { target: Some(t) } => return ncmd_client::cmd_default(&t),
         Cmd::Default { target: None } => return ncmd_client::cmd_hosts(),
-        Cmd::Update { check, force } => {
+        Cmd::Update { what: Some(_), .. } => bail!("coming next"),
+        Cmd::Update { what: None, check, force, .. } => {
             let r = update::run(check, force)?;
             if !check {
                 agent::service::refresh();
