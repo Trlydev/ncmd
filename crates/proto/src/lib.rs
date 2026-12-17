@@ -44,6 +44,8 @@ pub const REFUSED: u8 = 4;
 /// Interactive terminal (`ncmd root`), client → server: keystrokes / terminal size (cols:u16le rows:u16le).
 pub const IN: u8 = 5;
 pub const RESIZE: u8 = 6;
+/// File transfer stream (`ncmd send` / `ncmd get`), either direction: see [`Xfer`].
+pub const DATA: u8 = 7;
 
 pub type Secret = [u8; 32];
 
@@ -95,6 +97,35 @@ pub struct Request {
     /// the client sends IN / RESIZE frames and the server streams OUT frames, then EXIT.
     #[serde(default)]
     pub pty: Option<PtySize>,
+    /// Set = a file transfer instead of a command (args ignored).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xfer: Option<Xfer>,
+}
+
+/// File transfer. The files travel as DATA frames whose first byte is a tag: `H` + JSON
+/// [`FileHeader`], `D` + file bytes (after its header), `E` = end of the stream.
+/// Upload: client → server, then the server answers OUT/ERR + EXIT. Download: server → client.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum Xfer {
+    /// Save the stream in this folder on the server ("" = its Downloads folder).
+    Upload { dest: String, overwrite: bool },
+    /// Stream this file or folder from the server.
+    Download { path: String },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct FileHeader {
+    /// Relative path with `/` separators (a folder's contents keep their place under it).
+    pub path: String,
+    pub size: u64,
+    #[serde(default)]
+    pub dir: bool,
+    /// Unix permission bits (the executable bit survives); 0 = default.
+    #[serde(default)]
+    pub mode: u32,
+    /// Modification time, seconds since 1970.
+    #[serde(default)]
+    pub mtime: i64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -408,7 +439,7 @@ mod tests {
         let s = TcpStream::connect(addr)?;
         let (r, hello) = client_hello(s.try_clone()?)?;
         let secret = secret_for(&hello);
-        let (mut rx, _tx) = client_finish(r, s, &hello, auth, &secret, &Request { args: vec!["vol".into(), "mute".into()], stdin: None, pty: None })?;
+        let (mut rx, _tx) = client_finish(r, s, &hello, auth, &secret, &Request { args: vec!["vol".into(), "mute".into()], ..Default::default() })?;
         let mut out = String::new();
         let code = loop {
             let f = rx.recv()?;

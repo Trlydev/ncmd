@@ -496,6 +496,13 @@ fn serve_conn(s: TcpStream, me: &proto::ServerIdentity, ip: IpAddr) -> Result<()
     // (on Windows each socket handle keeps its own timeout)
     s.set_read_timeout(None)?;
     rx.get_ref().set_read_timeout(None)?;
+    if let Some(x) = req.xfer {
+        info!("remote: {ip} transfers files ({})", match &x {
+            proto::Xfer::Upload { dest, .. } => format!("to '{dest}'"),
+            proto::Xfer::Download { path } => format!("gets '{path}'"),
+        });
+        return ncmd_client::xfer::serve(x, rx, tx);
+    }
     if let Some(size) = req.pty {
         info!("remote: {ip} opens an interactive shell");
         let tx = Arc::new(Mutex::new(tx));

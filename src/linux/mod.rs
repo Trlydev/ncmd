@@ -625,6 +625,14 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
         Cmd::Default { target: Some(t) } => return ncmd_client::cmd_default(&t),
         Cmd::Default { target: None } => return ncmd_client::cmd_hosts(),
         Cmd::Root { target } => return ncmd_client::root(target.as_deref()),
+        Cmd::Send { mut items, overwrite } => {
+            let target = items.pop().unwrap_or_default();
+            if !target.starts_with('@') {
+                bail!("put the PC last, with an @: ncmd send {} @<pc>", items.join(" "));
+            }
+            return ncmd_client::xfer::send(&items, &target, overwrite);
+        }
+        Cmd::Get { source, to, overwrite } => return ncmd_client::xfer::get(&source, to.as_deref(), overwrite),
         Cmd::Run { .. } => bail!("`ncmd run` is handled before parsing"),
         Cmd::Install { system, no_agent, agent_only, .. } => return setup::install(system, no_agent, agent_only),
         Cmd::Update { check, force } => {

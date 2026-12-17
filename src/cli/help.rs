@@ -77,7 +77,7 @@ const REMOTE: &str = "Remote control (other PCs, no SSH)";
 
 /// Topics in overview order, with how many examples the overview shows for each.
 const TOPICS: &[(&str, usize)] =
-    &[(AUDIO, 6), (HOTKEYS, 4), (WIN, 7), (PROC, 5), (DISP, 7), (SYS, 6), (INPUT, 5), (CLIP, 2), (UI, 5), (SCRIPT, 3), (REMOTE, 5), (SETUP, 3), (DIAG, 3)];
+    &[(AUDIO, 6), (HOTKEYS, 4), (WIN, 7), (PROC, 5), (DISP, 7), (SYS, 6), (INPUT, 5), (CLIP, 2), (UI, 5), (SCRIPT, 3), (REMOTE, 7), (SETUP, 3), (DIAG, 3)];
 
 #[rustfmt::skip]
 static EXAMPLES: &[Ex] = &[
@@ -213,6 +213,8 @@ static EXAMPLES: &[Ex] = &[
     ex(REMOTE, "login gamingpc", "log in to another PC once (asks its password; --key for a shared key)"),
     ex(REMOTE, "@gamingpc vol mute", "run any command on a PC you logged in to"),
     ex(REMOTE, "root gamingpc", "interactive shell on that PC, like SSH (`exit` leaves)"),
+    ex(REMOTE, "send report.pdf photos @gamingpc", "send files / folders (to its Downloads; @gamingpc:Desktop for another folder)"),
+    ex(REMOTE, "get @gamingpc:Documents/notes.txt", "copy a file or folder from that PC to this folder"),
     ex(REMOTE, "hosts", "PCs you're logged in to"),
     ex(REMOTE, "remote status", "on? listening? firewall? which login methods?"),
     ex(REMOTE, "remote off", "stop accepting commands from the LAN"),

@@ -11,6 +11,8 @@ use anyhow::{Context, Result, bail};
 use ncmd_proto as proto;
 use serde::{Deserialize, Serialize};
 
+pub mod xfer;
+
 pub use proto::TCP_PORT;
 
 // ------------------------------------------------------------------ saved hosts
@@ -171,7 +173,7 @@ fn run_on(stream: TcpStream, h: &Host, args: Vec<String>, stdin: Option<String>,
         bail!("a different PC ('{}') answered at {} — run `ncmd discover`", hello.name, h.addr);
     }
     let secret: proto::Secret = proto::from_hex(&h.secret)?.try_into().map_err(|_| anyhow::anyhow!("corrupt saved secret; `ncmd login {}` again", h.name))?;
-    let (mut rx, _tx) = proto::client_finish(r, stream, &hello, &h.auth, &secret, &proto::Request { args, stdin, pty: None })?;
+    let (mut rx, _tx) = proto::client_finish(r, stream, &hello, &h.auth, &secret, &proto::Request { args, stdin, ..Default::default() })?;
     let mut out = std::io::stdout();
     let mut err = std::io::stderr();
     loop {
@@ -196,6 +198,18 @@ fn run_on(stream: TcpStream, h: &Host, args: Vec<String>, stdin: Option<String>,
             _ => {}
         }
     }
+}
+
+/// Log in to `target` (or the default PC) and send `req`: the encrypted channel, ready to use.
+pub fn session(target: Option<&str>, req: &proto::Request) -> Result<(Host, proto::Receiver<TcpStream>, proto::Sender<TcpStream>)> {
+    let (h, stream) = open(target)?;
+    let (r, hello) = proto::client_hello(stream.try_clone()?).map_err(handshake_hint)?;
+    if hello.id != h.id {
+        bail!("a different PC ('{}') answered at {} — run `ncmd discover`", hello.name, h.addr);
+    }
+    let secret: proto::Secret = proto::from_hex(&h.secret)?.try_into().map_err(|_| anyhow::anyhow!("corrupt saved secret; `ncmd login {}` again", h.name))?;
+    let (rx, tx) = proto::client_finish(r, stream, &hello, &h.auth, &secret, req)?;
+    Ok((h, rx, tx))
 }
 
 /// Commands that need a secret typed by the user each time (`unlock`): asked here, where the user
@@ -281,7 +295,7 @@ pub fn root(target: Option<&str>) -> Result<i32> {
     }
     let secret: proto::Secret = proto::from_hex(&h.secret)?.try_into().map_err(|_| anyhow::anyhow!("corrupt saved secret; `ncmd login {}` again", h.name))?;
     let size = term::size();
-    let (mut rx, tx) = proto::client_finish(r, stream, &hello, &h.auth, &secret, &proto::Request { args: vec![], stdin: None, pty: Some(size) })?;
+    let (mut rx, tx) = proto::client_finish(r, stream, &hello, &h.auth, &secret, &proto::Request { pty: Some(size), ..Default::default() })?;
     eprintln!("ncmd: connected to {} — type `exit` to leave\r", h.name);
     let raw = term::Raw::enable()?;
     let tx = std::sync::Arc::new(std::sync::Mutex::new(tx));

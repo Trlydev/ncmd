@@ -126,6 +126,14 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
         Cmd::Default { target: None } => return ncmd_client::cmd_hosts(),
         Cmd::Update { check, force } => return update::run(check, force),
         Cmd::Root { target } => return ncmd_client::root(target.as_deref()),
+        Cmd::Send { mut items, overwrite } => {
+            let target = items.pop().unwrap_or_default();
+            if !target.starts_with('@') {
+                bail!("put the PC last, with an @: ncmd send {} @<pc>", items.join(" "));
+            }
+            return ncmd_client::xfer::send(&items, &target, overwrite);
+        }
+        Cmd::Get { source, to, overwrite } => return ncmd_client::xfer::get(&source, to.as_deref(), overwrite),
         Cmd::Remote(r) => match r {
             RemoteCmd::On { password, name } => agent::remote::on(password, name)?,
             RemoteCmd::Off => agent::remote::off()?,

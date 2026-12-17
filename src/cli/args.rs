@@ -85,6 +85,25 @@ pub enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         command: Vec<String>,
     },
+    /// Send files or folders to another PC: `ncmd send report.pdf photos/ @gamingpc` (lands in its
+    /// Downloads; `@gamingpc:Desktop` or `@gamingpc:C:\\temp` for another folder)
+    Send {
+        /// Files / folders, then the PC as @pc or @pc:folder
+        #[arg(required = true, num_args = 2..)]
+        items: Vec<String>,
+        /// Replace files that already exist there
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// Copy a file or folder from another PC: `ncmd get @gamingpc:Documents/notes.txt` (to this folder)
+    Get {
+        /// @pc:path (relative paths start in that PC's home folder)
+        source: String,
+        /// Folder to save in (default: the current one)
+        to: Option<String>,
+        #[arg(long)]
+        overwrite: bool,
+    },
     /// Interactive shell on another PC, like SSH: `ncmd root gamingpc` (or `ncmd @gamingpc root`)
     Root {
         /// PC you logged in to (default: your default PC)
