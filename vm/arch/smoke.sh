@@ -65,6 +65,14 @@ chk "shortcut: .desktop" 0 'Exec=' R '$N shortcut /usr/bin/foot /tmp && cat /tmp
 chk "help: windows-only section" 0 'WINDOWS ONLY' R 'NO_COLOR=1 $N help'
 chk "reg: windows hint" 1 'is a Windows command.*ncmd @<pc> reg' R '$N reg get "HKCU\\Software" x'
 chk "screensaver: hint" 1 'Windows command.*ncmd lock' R '$N screensaver'
+chk "workspace: list" 0 '^\* ' R '$N workspace'
+chk "workspace: move window" 0 '^  3 +1 window' R '$N workspace 3 --move process:foot && $N workspace'
+R '$N workspace 1 --move process:foot --follow' >/dev/null 2>&1
+chk "win: float + pin" 0 'pinned' R '$N win float process:foot on && $N win pin process:foot on && $N win info process:foot | grep -q "\"topmost\": true" && echo pinned; $N win pin process:foot off; $N win float process:foot off'
+chk "dnd: on / off" 0 'is on.*is off' R 'pgrep -x mako >/dev/null || (mako >/dev/null 2>&1 &); sleep 0.5; $N dnd on >/dev/null; a=$($N dnd); $N dnd off >/dev/null; echo $a $($N dnd)'
+chk "dark mode" 0 'is on' R '$N dark-mode on >/dev/null && $N dark-mode; $N dark-mode off >/dev/null'
+chk "wallpaper (swaybg)" 0 'swaybg' R '$N wallpaper s1.png >/dev/null && sleep 1 && pgrep -a swaybg; pkill -x swaybg'
+chk "night light" 0 'hyprsunset -t 4500' R '$N night-light 4500 >/dev/null && sleep 1 && pgrep -a hyprsunset; $N night-light off >/dev/null'
 
 # ------------------------------------------------------------------ SSH → agent
 chk "ssh: no desktop vars" 0 '^none$' S 'echo ${WAYLAND_DISPLAY:-none}'
@@ -95,6 +103,11 @@ chk "remote: exit code" 4 '' H @smokearch shell "exit 4"
 chk "remote: stdin + unicode" 0 '^ünï ✓$' bash -c "echo 'ünï ✓' | XDG_CONFIG_HOME=$CFG $LX @smokearch clip set - && XDG_CONFIG_HOME=$CFG $LX @smokearch clip get"
 R '(hyprlock >/dev/null 2>&1 &); sleep 2' >/dev/null 2>&1
 chk "remote: unlock (piped password)" 0 'unlocked' bash -c "echo ncmd-test-vm | XDG_CONFIG_HOME=$CFG $LX @smokearch unlock"
+T=$(mktemp -d); echo "sent ✓" > "$T/s.txt"
+chk "remote: send" 0 'saved s.txt' H send "$T/s.txt" @smokearch --overwrite
+chk "remote: get" 0 '^sent ✓$' bash -c "XDG_CONFIG_HOME=$CFG $LX get @smokearch:Downloads/s.txt $T/back >/dev/null && cat $T/back/s.txt"
+rm -rf "$T"
+chk "remote: @all" 0 '── smokearch' H @all vol get
 chk "remote: windows hint" 1 'Windows command' H @smokearch reg get 'HKCU\Software' x
 if want "remote: root"; then
     if out=$(XDG_CONFIG_HOME=$CFG timeout 120 python3 "$ROOT/vm/root_test.py" --linux "$LX" root smokearch 2>&1); then ok "remote: root (interactive shell)"; else bad "remote: root (interactive shell)" "$out"; fi
@@ -110,6 +123,9 @@ if want "win→linux" && virsh -c qemu:///system domstate win11 2>/dev/null | gr
     chk "win→linux: login" 0 'logged in' "$ROOT/vm/vm.sh" run login smokearch --password "$PW"
     chk "win→linux: run" 0 'foot' "$ROOT/vm/vm.sh" run @smokearch win list
     chk "win→linux: shell" 0 'Linux' "$ROOT/vm/vm.sh" run @smokearch shell "uname -s"
+    S '$N clip set "from linux ✓"' >/dev/null 2>&1
+    chk "win→linux: clip get @pc" 0 'copied smokearch' "$ROOT/vm/vm.sh" run clip get @smokearch
+    chk "win→linux: send" 0 'saved' "$ROOT/vm/vm.sh" run send 'C:\ncmd\ui.ps1' @smokearch --overwrite
     "$ROOT/vm/vm.sh" run logout smokearch >/dev/null 2>&1
     S '$N remote off' >/dev/null 2>&1
 fi

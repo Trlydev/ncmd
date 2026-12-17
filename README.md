@@ -72,7 +72,9 @@ a Windows PC (`ncmd @<pc> reg …`). Typing one on Linux says the same instead o
 | Clipboard, screenshots | `wl-clipboard` / `grim` on Wayland, `xclip` / `maim` on X11 | |
 | Brightness, monitor input | DDC/CI over `/dev/i2c-*`; laptop panels through logind | `i2c` group + `i2c-dev` module for external monitors |
 | Power, lock | systemd / logind | |
-| `ncmd unlock` | checks your password with PAM, then unlocks (logind, or types it into hyprlock / swaylock …) | asks for the password **every time**; never stored |
+| `ncmd unlock` | checks your password with PAM, then unlocks (logind, or types it into hyprlock / swaylock …), on any keyboard layout | asks for the password **every time**; never stored |
+| Workspaces, `win float` / `win pin` | Hyprland, niri, sway IPC; X11 via EWMH | |
+| `dnd`, `night-light`, `drive` | mako / swaync / dunst / GNOME; hyprsunset / wlsunset / xrandr; udisks | |
 | Hotkeys | Hyprland / sway key binds; elsewhere the agent watches the keyboard | the latter: `input` group |
 | Dialogs, notifications, speech | `zenity`/`kdialog`, freedesktop notifications, `spd-say`/`espeak-ng` | |
 
@@ -97,6 +99,12 @@ ncmd @gamingpc win list           # or on a specific one
 ncmd @gamingpc shell "Get-Process | select -first 5"    # any shell command, output comes back
 ncmd root                         # interactive shell on the PC, like SSH (`exit` leaves)
 ncmd @linuxbox unlock             # asks for the password here, sends it encrypted
+ncmd send report.pdf photos @gamingpc     # files / folders -> its Downloads (@gamingpc:Desktop …)
+ncmd get @gamingpc:Documents/notes.txt    # and back, to this folder
+ncmd @all vol mute                # every PC you're logged in to at once
+ncmd wake gamingpc --wait         # Wake-on-LAN (needs it enabled in the PC's BIOS / network card)
+ncmd clip send @gamingpc          # your clipboard there; `clip get @gamingpc` the other way
+ncmd clip sync @gamingpc on       # keep clipboards in sync, both ways (text)
 ```
 The command isn't checked on your side: the other PC decides what it means, so a Linux PC can
 run Windows-only commands on a Windows PC and the other way round.
@@ -116,8 +124,24 @@ run Windows-only commands on a Windows PC and the other way round.
   `scoop update ncmd`).
 * `ncmd shell` uses your default shell (Windows: PowerShell 7, falls back to Windows PowerShell 5.1
   with a warning, then cmd.exe; `ncmd shell --set-default cmd` changes it. Linux: `$SHELL`).
-* `ncmd unlock` isn't available for Windows: its sign-in screen only takes input from a SYSTEM
-  service, which ncmd doesn't install.
+* Global flags go along: `ncmd -v run …` traces on the other PC; `ncmd --json @pc …`.
+
+### The ncmd service (Windows, optional)
+Windows' sign-in screen only takes input from a SYSTEM service, so unlocking needs one. From an
+elevated terminal, once:
+```
+ncmd agent service on                  # ncmd unlock + sign-in while nobody is signed in
+ncmd agent service on --allow-admin    # also: ncmd admin <command> = run as administrator, no UAC prompt
+```
+* `ncmd unlock` asks for your password **every time** (on the PC you type on) and never stores it.
+  The service checks it with Windows first (a wrong one never reaches the screen; 5 wrong tries lock
+  it for a minute), then types it on the sign-in screen. A Windows Hello PIN works too.
+* While nobody is signed in, other PCs still reach it (same name, password, key), but only for
+  `unlock` (signs you in) and `shutdown` / `reboot` / `sleep` / `hibernate`.
+* `ncmd admin …` only works after `--allow-admin`, and only for administrator accounts: anything
+  running as you could then get admin rights without a prompt, so it's off by default.
+* It runs from its own copy in Program Files (only admins can replace it); `ncmd agent service off`
+  removes it; `ncmd install` / `update` (elevated) keep it current.
 
 ## Getting help
 ```
@@ -159,7 +183,7 @@ Typing a NirCmd command by mistake (`ncmd setsysvolume 32768`) prints the ncmd e
 | `setbrightness 50` | `ncmd brightness set 50` (`change -10`, `get`, `-m <index>`) |
 | `setdisplay 1920 1080 32 144` | `ncmd set-display 1920x1080 --hz 144` (`-m 1`, `--temp`) |
 | — | `ncmd monitor list`, `ncmd monitor modes` |
-| `lockws` | `ncmd lock` (Linux: also `ncmd unlock`) |
+| `lockws` | `ncmd lock` / `ncmd unlock` (Windows: with the ncmd service) |
 | `standby` / `hibernate` | `ncmd sleep` / `ncmd hibernate` |
 | `exitwin poweroff` / `reboot` / `logoff` | `ncmd shutdown` / `reboot` / `logoff` (`--force`, `--delay 60 --message …`) |
 | `abortshutdown` | `ncmd abort-shutdown` |
@@ -212,6 +236,8 @@ Typing a NirCmd command by mistake (`ncmd setsysvolume 32768`) prints the ncmd e
 | — | `ncmd media next` / `pause` / `toggle` / `info` (`--app spotify`) — whatever is playing |
 | — | `ncmd monitor input hdmi1` — switch monitor input over DDC/CI (no argument = show) |
 | — | `ncmd agent autostart off` — don't start the agent at logon |
+| — | `ncmd dark-mode toggle`, `ncmd wallpaper beach.jpg` (`--fit`, `-m 1`), `ncmd bluetooth off` |
+| — | `ncmd admin <command>` — as administrator without a prompt (Windows, opt-in service) |
 | `wait 500` | `ncmd wait 500` |
 | `script file.ncl` | `ncmd script file.txt` |
 | `loop 5 1000 …` | `ncmd repeat 5 --interval 1000 -- key volup` |

@@ -32,10 +32,12 @@ struct Config {
 /// The Windows service (SYSTEM) reads the owner's settings instead of its own.
 static CONFIG_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
+#[cfg(windows)]
 pub fn use_config(p: PathBuf) {
     let _ = CONFIG_OVERRIDE.set(p);
 }
 
+#[cfg(windows)]
 pub fn config_path() -> Result<PathBuf> {
     path()
 }

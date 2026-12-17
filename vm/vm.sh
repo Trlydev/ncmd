@@ -190,6 +190,25 @@ test)
             r "windows client: @pc" "$(vssh 'ncmd @vmpc win list' | grep -c 'Program Manager')" "1"
             rc=0; out=$(python3 -I "$ROOT/vm/root_test.py" --no-exit-code ssh "${SSHOPTS[@]/BatchMode=yes/BatchMode=no}" -tt "$(target)" ncmd root vmpc 2>&1) || rc=$?
             r "windows client: ncmd root" "$rc" "0"; [[ $rc != 0 ]] && echo "$out" | grep -v "^PASS"
+            # 0.8: files, admin, unlock, dark mode
+            T=$(mktemp -d); echo "file ✓ $$" > "$T/sent.txt"
+            "$LX" send "$T/sent.txt" @vmpc --overwrite >/dev/null 2>&1
+            "$LX" get @vmpc:Downloads/sent.txt "$T/back" >/dev/null 2>&1
+            r "linux: send + get" "$(cat "$T/back/sent.txt" 2>/dev/null)" "file ✓ $$"; rm -rf "$T"
+            vssh 'ncmd agent service on --allow-admin' >/dev/null 2>&1
+            r "service running" "$(vssh 'ncmd agent service' | cut -c1-21)" "ncmd service: running"
+            rc=0; "$LX" run reg set 'HKLM\Software\ncmdsmoke' X 3 --type dword >/dev/null 2>&1 || rc=$?
+            r "admin: refused without it" "$rc" "1"
+            "$LX" run admin reg set 'HKLM\Software\ncmdsmoke' X 3 --type dword >/dev/null 2>&1
+            r "admin: HKLM write" "$("$LX" run reg get 'HKLM\Software\ncmdsmoke' X 2>&1 | tr -d '\r')" "3"
+            "$LX" run admin reg del 'HKLM\Software\ncmdsmoke' --tree >/dev/null 2>&1
+            "$LX" run lock >/dev/null 2>&1; sleep 4
+            r "unlock: wrong password" "$(echo not-it | "$LX" run unlock 2>&1 | grep -c 'wrong password')" "1"
+            r "unlock" "$(echo ncmd-test-vm | "$LX" run unlock 2>&1)" "unlocked"
+            r "unlock: not locked" "$(echo ncmd-test-vm | "$LX" run unlock 2>&1)" "the screen isn't locked"
+            "$LX" run dark-mode on >/dev/null 2>&1
+            r "dark mode" "$("$LX" run dark-mode 2>&1 | tr -d '\r')" "dark mode is on"
+            "$LX" run dark-mode off >/dev/null 2>&1
             r "linux: wrong password" "$("$LX" login vmpc --password nope 2>&1 | grep -c 'wrong password')" "1"
             vssh 'ncmd remote off' >/dev/null 2>&1 || echo "FAIL  ssh: remote off"
             rc=0; "$LX" run mouse pos >/dev/null 2>&1 || rc=$?; r "linux: remote off refuses" "$rc" "1"
