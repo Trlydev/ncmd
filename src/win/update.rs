@@ -21,7 +21,7 @@ fn scoop_update(root: &std::path::Path, global: bool, check: bool) -> Result<i32
         .and_then(|v| v["version"].as_str().map(str::to_string))
         .unwrap_or_else(|| current.to_string());
     if check {
-        let r = ncmd_client::latest("ncmd.exe")?;
+        let r = ncmd_client::latest(ncmd_client::release_asset())?;
         if ncmd_client::newer(&r.version, &installed) {
             println!("update available: {installed} -> {} (installed by Scoop; `ncmd update` runs `scoop update ncmd`)", r.version);
         } else {
@@ -60,7 +60,7 @@ pub fn run(check: bool, force: bool) -> Result<i32> {
         println!("ncmd {current} was installed by {pm} — update it with `winget upgrade ncmd`");
         return Ok(0);
     }
-    let r = ncmd_client::latest("ncmd.exe")?;
+    let r = ncmd_client::latest(ncmd_client::release_asset())?;
     if !ncmd_client::newer(&r.version, current) && !force {
         println!("ncmd {current} is up to date");
         return Ok(0);

@@ -1,5 +1,6 @@
 # Push a tag like v0.3.0 (matching Cargo.toml's version) to publish a release:
-# builds ncmd.exe, attaches it to a GitHub release, and updates the Scoop manifest (bucket/ncmd.json).
+# builds ncmd.exe / ncmd-arm64.exe and ncmd-linux-x86_64 / -aarch64, attaches them to a GitHub
+# release, and updates the Scoop manifest (bucket/ncmd.json).
 name: release
 on:
   push:
@@ -7,7 +8,20 @@ on:
 permissions:
   contents: write
 jobs:
+  windows-arm64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add aarch64-pc-windows-msvc
+      - run: cargo build --release --locked --target aarch64-pc-windows-msvc
+      - run: copy target\aarch64-pc-windows-msvc\release\ncmd.exe ncmd-arm64.exe
+        shell: cmd
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ncmd-arm64
+          path: ncmd-arm64.exe
   release:
+    needs: windows-arm64
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -19,31 +33,41 @@ jobs:
           [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != Cargo.toml version $v"; exit 1; }
       - name: Toolchain
         run: |
-          sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
-          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu --target x86_64-unknown-linux-gnu
+          sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 gcc-aarch64-linux-gnu
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu
       - name: Build
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: |
           cargo build --release --locked --target x86_64-pc-windows-gnu
           cargo build --release --locked --target x86_64-unknown-linux-gnu
+          cargo build --release --locked --target aarch64-unknown-linux-gnu
       - name: Test (protocol)
         run: cargo test --release --locked -p ncmd-proto -p ncmd-client --target x86_64-unknown-linux-gnu
+      - uses: actions/download-artifact@v4
+        with:
+          name: ncmd-arm64
       - name: Package
         run: |
           cp target/x86_64-pc-windows-gnu/release/ncmd.exe ncmd.exe
           cp target/x86_64-unknown-linux-gnu/release/ncmd ncmd-linux-x86_64
-          sha256sum ncmd.exe > ncmd.exe.sha256
-          sha256sum ncmd-linux-x86_64 > ncmd-linux-x86_64.sha256
+          cp target/aarch64-unknown-linux-gnu/release/ncmd ncmd-linux-aarch64
+          for f in ncmd.exe ncmd-arm64.exe ncmd-linux-x86_64 ncmd-linux-aarch64; do sha256sum "$f" > "$f.sha256"; done
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             ncmd.exe
             ncmd.exe.sha256
+            ncmd-arm64.exe
+            ncmd-arm64.exe.sha256
             ncmd-linux-x86_64
             ncmd-linux-x86_64.sha256
+            ncmd-linux-aarch64
+            ncmd-linux-aarch64.sha256
           generate_release_notes: true
       - name: Update Scoop manifest
         run: |
-          python3 scripts/update-scoop.py "${GITHUB_REF_NAME#v}" "$(cut -d' ' -f1 ncmd.exe.sha256)" "$GITHUB_REPOSITORY"
+          python3 scripts/update-scoop.py "${GITHUB_REF_NAME#v}" "$(cut -d' ' -f1 ncmd.exe.sha256)" "$(cut -d' ' -f1 ncmd-arm64.exe.sha256)" "$GITHUB_REPOSITORY"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add bucket/ncmd.json

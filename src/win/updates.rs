@@ -117,7 +117,7 @@ fn scoop() -> Vec<Item> {
 
 fn ncmd_self() -> Option<Item> {
     let current = env!("CARGO_PKG_VERSION");
-    let r = ncmd_client::latest("ncmd.exe").ok()?;
+    let r = ncmd_client::latest(ncmd_client::release_asset()).ok()?;
     ncmd_client::newer(&r.version, current).then(|| Item { kind: "ncmd".into(), name: "ncmd".into(), from: current.into(), to: r.version, source: "ncmd".into(), id: "ncmd".into() })
 }
 

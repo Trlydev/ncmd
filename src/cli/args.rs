@@ -161,6 +161,12 @@ pub enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         command: Vec<String>,
     },
+    /// Tab completion for your shell: `ncmd completions bash|zsh|fish|powershell` (prints the script;
+    /// `ncmd install` sets it up for bash / zsh / fish on Linux)
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
     /// Interactive shell on another PC, like SSH: `ncmd root gamingpc` (or `ncmd @gamingpc root`)
     Root {
         /// PC you logged in to (default: your default PC)

@@ -735,6 +735,16 @@ pub struct Release {
 }
 
 /// Latest GitHub release and the download URLs of `asset` + `asset.sha256`.
+/// This build's release file: ncmd.exe / ncmd-arm64.exe on Windows, ncmd-linux-<cpu> on Linux.
+pub fn release_asset() -> &'static str {
+    match (cfg!(windows), std::env::consts::ARCH) {
+        (true, "aarch64") => "ncmd-arm64.exe",
+        (true, _) => "ncmd.exe",
+        (false, "aarch64") => "ncmd-linux-aarch64",
+        (false, _) => "ncmd-linux-x86_64",
+    }
+}
+
 pub fn latest(asset: &str) -> Result<Release> {
     let j: serde_json::Value = serde_json::from_str(&curl_text(&format!("https://api.github.com/repos/{REPO}/releases/latest"))?)?;
     let tag = j["tag_name"].as_str().context("no release found")?;

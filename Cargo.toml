@@ -16,6 +16,7 @@ ncmd-proto = { path = "crates/proto" }
 ncmd-client = { path = "crates/client" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "wrap_help"] }
+clap_complete = "4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 png = "0.17"

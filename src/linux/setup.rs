@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-const ASSET: &str = "ncmd-linux-x86_64";
 
 fn home() -> Result<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from).context("$HOME not set")
@@ -58,6 +57,7 @@ pub fn install(system: bool, no_agent: bool, agent_only: bool) -> Result<i32> {
     if !no_agent {
         setup_agent();
     }
+    setup_completions();
     if !on_path(&dir) {
         let d = dir.display();
         println!("\n{d} is not on your PATH yet. Add it:");
@@ -67,6 +67,28 @@ pub fn install(system: bool, no_agent: bool, agent_only: bool) -> Result<i32> {
     println!("\nControl other PCs:  `ncmd discover`, then `ncmd login <pc>`.");
     println!("Let others control this one:  `ncmd remote on`.   Updates: `ncmd update`.");
     Ok(0)
+}
+
+/// Tab completion for bash / zsh / fish, in the per-user places each shell looks.
+fn setup_completions() {
+    use clap_complete::Shell;
+    let Ok(home) = home() else { return };
+    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or(home.join(".local/share"));
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or(home.join(".config"));
+    let targets = [
+        (Shell::Bash, data.join("bash-completion/completions/ncmd")),
+        (Shell::Zsh, data.join("zsh/site-functions/_ncmd")),
+        (Shell::Fish, config.join("fish/completions/ncmd.fish")),
+    ];
+    let mut done = Vec::new();
+    for (sh, p) in targets {
+        if p.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::write(&p, crate::cli::completions(sh)).is_ok() {
+            done.push(sh.to_string());
+        }
+    }
+    if !done.is_empty() {
+        println!("completion  {} (zsh: add `fpath+=({}/zsh/site-functions)` before compinit if it isn't there)", done.join(", "), data.display());
+    }
 }
 
 /// Autostart entry + start the agent now (it runs commands from SSH and other PCs in the desktop).
@@ -92,11 +114,11 @@ fn setup_agent() {
 }
 
 pub fn update(check: bool, force: bool) -> Result<i32> {
-    if !cfg!(target_arch = "x86_64") {
-        bail!("releases are built for x86_64 only — build from source on this machine");
+    if !matches!(std::env::consts::ARCH, "x86_64" | "aarch64") {
+        bail!("releases are built for x86_64 and aarch64 — build from source on this machine");
     }
     let current = env!("CARGO_PKG_VERSION");
-    let r = ncmd_client::latest(ASSET)?;
+    let r = ncmd_client::latest(ncmd_client::release_asset())?;
     if !ncmd_client::newer(&r.version, current) && !force {
         println!("ncmd for Linux {current} is up to date");
         return Ok(0);
@@ -108,7 +130,7 @@ pub fn update(check: bool, force: bool) -> Result<i32> {
     let me = std::env::current_exe()?;
     let dir = me.parent().context("bad path")?;
     let tmpdir = std::env::temp_dir().join(format!("ncmd-update-{}", std::process::id()));
-    let new = ncmd_client::download_verified(&r, &tmpdir, ASSET)?;
+    let new = ncmd_client::download_verified(&r, &tmpdir, ncmd_client::release_asset())?;
     let r2 = replace_file(&new, &me);
     let _ = std::fs::remove_dir_all(&tmpdir);
     r2.with_context(|| format!("replace {}", me.display()))?;
