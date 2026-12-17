@@ -1,7 +1,10 @@
 # ncmd — a modern NirCmd replacement (Rust)
 
 A single static `ncmd.exe` (~1.3 MB, no runtime deps) for Windows 10/11 that covers NirCmd's
-day-to-day commands and fixes the ones that stopped working well on modern Windows.
+day-to-day commands and fixes the ones that stopped working well on modern Windows — and the same
+`ncmd` for **Linux** (Wayland: Hyprland, niri, sway; X11), with the same commands where Linux has
+an equivalent. Any PC can control any other over the LAN, Windows or Linux, without SSH:
+`ncmd @gamingpc vol mute`.
 
 ## What it fixes vs NirCmd
 
@@ -49,41 +52,72 @@ itself and hands the command to the agent, which runs it and sends back output a
 * `ncmd agent status` / `agent start` / `agent stop`; `NCMD_NO_RELAY=1` disables relaying.
 * Updating over SSH (`ncmd install` with a newer exe) restarts the agent with the new version.
 
-## Control it from Linux (no SSH)
-On the Windows PC, once — from an elevated terminal (or over SSH as an admin), so it can add the
-firewall rule; nothing pops up:
+## On Linux
+Download `ncmd-linux-x86_64` from the releases, then let it install itself:
+```
+chmod +x ncmd-linux-x86_64 && ./ncmd-linux-x86_64 install     # -> ~/.local/bin/ncmd, starts the agent
+ncmd update                       # later: latest release, checksum-verified
+```
+Commands run on the Linux PC itself: `ncmd vol mute`, `ncmd win list`, `ncmd media next`,
+`ncmd screenshot shot.png` … `ncmd help` shows what works here; commands that only exist on Windows
+(`reg`, `screensaver`, `win click-button` …) are listed at the bottom, in the form that runs them on
+a Windows PC (`ncmd @<pc> reg …`). Typing one on Linux says the same instead of "unknown command".
+
+| Area | How | Needs |
+|---|---|---|
+| Audio, per-app volume | PipeWire / PulseAudio (`pactl`) | `pipewire-pulse` or PulseAudio |
+| Media | MPRIS (any player that shows in your media widget) | |
+| Windows | Hyprland, niri, sway IPC; X11 via EWMH | X11: `wmctrl`, `xdotool`. GNOME/KDE Wayland don't let other programs move windows |
+| Keyboard, mouse | the kernel's virtual input device (works everywhere, lock screens included) | `/dev/uinput` access (the error message shows the one-time udev rule); `wtype` for non-ASCII text |
+| Clipboard, screenshots | `wl-clipboard` / `grim` on Wayland, `xclip` / `maim` on X11 | |
+| Brightness, monitor input | DDC/CI over `/dev/i2c-*`; laptop panels through logind | `i2c` group + `i2c-dev` module for external monitors |
+| Power, lock | systemd / logind | |
+| `ncmd unlock` | checks your password with PAM, then unlocks (logind, or types it into hyprlock / swaylock …) | asks for the password **every time**; never stored |
+| Hotkeys | Hyprland / sway key binds; elsewhere the agent watches the keyboard | the latter: `input` group |
+| Dialogs, notifications, speech | `zenity`/`kdialog`, freedesktop notifications, `spd-say`/`espeak-ng` | |
+
+The **agent** (`ncmd agent status`) runs in your desktop session: commands from SSH or another PC
+that need the desktop go through it. `ncmd install` adds an autostart entry; Hyprland, sway and niri
+don't read those, so it prints the one line to add to their config. From SSH, `ncmd agent start`
+starts it inside the running desktop session (through Hyprland / niri / sway).
+
+## Control other PCs (no SSH)
+Windows ↔ Windows, Windows ↔ Linux and Linux ↔ Linux all work the same way. On the PC to be
+controlled, once (on Windows from an elevated terminal, or over SSH as an admin, so it can add the
+firewall rule; nothing pops up):
 ```
 ncmd remote on --password <something>     # and/or: ncmd remote key   (prints a shared key)
 ```
-On Linux, download `ncmd-linux-x86_64` from the releases, then let it install itself:
+On the PC you control it from:
 ```
-chmod +x ncmd-linux-x86_64 && ./ncmd-linux-x86_64 install     # -> ~/.local/bin/ncmd
-ncmd update                       # later: latest release, checksum-verified
-```
-```
-ncmd discover                     # finds Windows PCs with remote control on
+ncmd discover                     # finds PCs with remote control on
 ncmd login gamingpc               # asks for the password once (or: --key ncmd-…)
-ncmd vol mute                     # runs on your default PC
+ncmd run vol mute                 # runs on your default PC
 ncmd @gamingpc win list           # or on a specific one
-ncmd shell "Get-Process | select -first 5"    # any shell command, output comes back
+ncmd @gamingpc shell "Get-Process | select -first 5"    # any shell command, output comes back
 ncmd root                         # interactive shell on the PC, like SSH (`exit` leaves)
+ncmd @linuxbox unlock             # asks for the password here, sends it encrypted
 ```
-Windows `ncmd.exe` has the same client commands — `ncmd discover`, `ncmd login <pc>`,
-`ncmd @<pc> <command>`, `ncmd root <pc>` — so one Windows PC can control another.
+The command isn't checked on your side: the other PC decides what it means, so a Linux PC can
+run Windows-only commands on a Windows PC and the other way round.
 * Anyone on your LAN **who knows the password or key** can send commands. The password is never
   sent over the network and everything is encrypted (ChaCha20-Poly1305 with per-connection keys),
   so someone listening on the Wi-Fi can't read commands, clipboard text or output.
-* Linux stores a derived key in `~/.config/ncmd/hosts.json` (readable only by you), not the password.
+* Clients store a derived key in `hosts.json` (`~/.config/ncmd/` or `%APPDATA%\ncmd\`, readable only
+  by you), not the password. A Linux PC's own remote settings are in `~/.config/ncmd/remote.json` (mode 0600).
 * 5 wrong logins lock that computer out for a minute. The firewall rule only admits the local subnet.
 * `ncmd remote status` / `remote off` / `remote password` / `remote key --clear`.
 * If `ncmd discover` finds nothing but the PC is on: a firewall on the Linux side may drop the
-  replies (`sudo ufw allow 47801/udp`), or log in by address: `ncmd login 192.168.1.50`.
-* `ncmd root` runs your shell in a real Windows pseudo-console (colours, arrow keys, tab completion,
-  Ctrl+C, window resizing). It runs as the logged-in user, not as administrator.
+  replies (`sudo ufw allow 47801/udp`), or log in by address: `ncmd login 192.168.1.50`. On a Linux
+  PC with ufw or firewalld active, `ncmd remote on` prints the rule to add (ncmd doesn't use sudo).
+* `ncmd root` runs your shell in a real pseudo-terminal (Windows: ConPTY; Linux: your login shell)
+  with colours, arrow keys, tab completion, Ctrl+C and resizing. It runs as the logged-in user.
 * `ncmd update` (Windows: for a downloaded / `ncmd install`ed copy; Scoop installs use
   `scoop update ncmd`).
-* `ncmd shell` uses your default shell (PowerShell 7), falls back to Windows PowerShell 5.1 with
-  a warning, then cmd.exe. `ncmd shell --set-default cmd` changes it.
+* `ncmd shell` uses your default shell (Windows: PowerShell 7, falls back to Windows PowerShell 5.1
+  with a warning, then cmd.exe; `ncmd shell --set-default cmd` changes it. Linux: `$SHELL`).
+* `ncmd unlock` isn't available for Windows: its sign-in screen only takes input from a SYSTEM
+  service, which ncmd doesn't install.
 
 ## Getting help
 ```
@@ -125,7 +159,7 @@ Typing a NirCmd command by mistake (`ncmd setsysvolume 32768`) prints the ncmd e
 | `setbrightness 50` | `ncmd brightness set 50` (`change -10`, `get`, `-m <index>`) |
 | `setdisplay 1920 1080 32 144` | `ncmd set-display 1920x1080 --hz 144` (`-m 1`, `--temp`) |
 | — | `ncmd monitor list`, `ncmd monitor modes` |
-| `lockws` | `ncmd lock` |
+| `lockws` | `ncmd lock` (Linux: also `ncmd unlock`) |
 | `standby` / `hibernate` | `ncmd sleep` / `ncmd hibernate` |
 | `exitwin poweroff` / `reboot` / `logoff` | `ncmd shutdown` / `reboot` / `logoff` (`--force`, `--delay 60 --message …`) |
 | `abortshutdown` | `ncmd abort-shutdown` |
@@ -194,7 +228,7 @@ Commands act on the topmost match; add `--all` for every match.
 * `script` files: one command per line, `#` comments, optional leading `ncmd`.
 
 ## Logging (for testing / bug reports)
-Every run appends to `%LOCALAPPDATA%\ncmd\ncmd.log` (rotates at 1 MB to `ncmd.log.1`):
+Every run appends to `%LOCALAPPDATA%\ncmd\ncmd.log` (Linux: `~/.local/state/ncmd/ncmd.log`; rotates at 1 MB to `ncmd.log.1`):
 ```
 2026-12-11 22:41:07.123 INFO  [4120] ["vol", "set", "30"] -> exit 0 (14 ms)
 2026-12-11 22:41:09.877 ERROR [5532] ["vol", "default", "headphones"] FAILED (9 ms): SetDefaultEndpoint(role 0) failed: ...
@@ -224,21 +258,21 @@ Bad arguments are logged as errors, so typos from hotkey tools (AutoHotkey, etc.
 
 ## Code layout
 ```
-src/main.rs     entry point, command definitions, dispatch
-crates/proto/   LAN protocol (discovery, encrypted channel) shared by Windows and Linux
-crates/linux/   the native Linux `ncmd` (remote control client)
-src/cli/        help (overview, examples, NirCmd lookup)
-src/common/     logging, utilities, COM setup
-src/agent/      desktop agent for SSH (relay) and install / uninstall
-src/devices/    audio, display (monitors, brightness, input), keyboard & mouse, media
-src/desktop/    windows, hotkeys, shell (shortcuts, recycle bin, play), clipboard / dialogs / screenshots
-src/system/     processes, power, registry & INI, services
-vm/             Windows test VM tooling and the smoke test
+src/main.rs     entry point; `@pc` / `run` forwarding
+src/cli/        the command line (shared by both OSes), help
+src/common/     logging, utilities, agent wire format, LAN remote control server (both OSes)
+src/win/        Windows: agent (relay, ConPTY, install), devices, desktop, system, dispatch
+src/linux/      Linux: agent (relay, pty, hotkeys), audio, wm (Hyprland/niri/sway/X11), input,
+                ddc, desktop, files, power, process, service, setup, dispatch (mod.rs)
+crates/proto/   LAN protocol (discovery, X25519 + ChaCha20-Poly1305 channel)
+crates/client/  the client side: discover, login, @pc, root (both OSes)
+vm/             Windows and Arch Linux test VMs and their smoke tests
 ```
 
 ## Releasing
 Bump `version` in Cargo.toml, commit, then `git tag v<version> && git push --tags`. The release
-workflow builds `ncmd.exe`, attaches it to a GitHub release and updates `bucket/ncmd.json` (Scoop).
+workflow builds `ncmd.exe` and `ncmd-linux-x86_64` (with `.sha256` files), attaches them to a GitHub
+release and updates `bucket/ncmd.json` (Scoop).
 
 ## Building
 On Windows (MSVC or GNU toolchain):
@@ -252,6 +286,8 @@ rustup target add x86_64-pc-windows-gnu
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 (`cargo zigbuild --target x86_64-pc-windows-gnu` also works without mingw.)
+
+The Linux build: `cargo build --release --target x86_64-unknown-linux-gnu`.
 
 ## Testing
 * **Unit tests** (parsers etc.) run on Linux under Wine: `cargo test` (`.cargo/config.toml` sets the
@@ -268,3 +304,11 @@ cargo build --release --target x86_64-pc-windows-gnu
   vm/vm.sh revert ready           # back to the clean, logged-in snapshot (agent installed) in seconds
   ```
   Host firewall: if UFW is active, `sudo ufw allow in on virbr0` (otherwise the VM gets no DHCP lease).
+* **Real Linux**: an Arch VM with Hyprland, niri and sway, driven by [`vm/arch.sh`](vm/arch.sh)
+  (`vm/arch.sh create` builds it from the official cloud image).
+  ```
+  vm/arch.sh test                 # deploy + Linux smoke test: local, SSH → agent, hotkeys,
+                                  # remote + root from the host, Windows → Linux
+  vm/arch.sh session sway         # switch compositor (hyprland | niri | sway)
+  vm/arch.sh run ncmd win list    # inside the graphical session
+  ```
