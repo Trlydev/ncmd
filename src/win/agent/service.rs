@@ -1,0 +1,629 @@
+//! The optional ncmd service (LocalSystem): what only SYSTEM can do, for the signed-in user.
+//!
+//! - `ncmd unlock`: Windows' sign-in screen only takes input from SYSTEM. The service checks the
+//!   password with Windows (LogonUser; a PIN can't be checked that way and is typed as given),
+//!   then starts a short-lived helper on the sign-in desktop that types it, and confirms the
+//!   session unlocked. The password is never stored.
+//! - `ncmd admin <command>` (only after `ncmd agent service on --allow-admin`): runs the command
+//!   with the caller's own elevated token, without a UAC prompt.
+//!
+//! Set up from an elevated terminal: `ncmd agent service on`. It runs from its own copy in
+//! Program Files (only admins can replace it) and is reached through `\\.\pipe\ncmd-service`;
+//! every request is checked against the identity of the process that sent it.
+
+use std::ffi::c_void;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use windows::Win32::Foundation::*;
+use windows::Win32::Security::Authorization::*;
+use windows::Win32::Security::*;
+use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+use windows::Win32::System::Pipes::*;
+use windows::Win32::System::RemoteDesktop::*;
+use windows::Win32::System::Services::*;
+use windows::Win32::System::StationsAndDesktops::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::core::{PCWSTR, PWSTR};
+
+use crate::common::agentio::{print_frames, write_frame};
+use crate::util::h;
+
+const NAME: &str = "ncmd";
+const PIPE: &str = r"\\.\pipe\ncmd-service";
+const PREFS: &str = r"HKLM\Software\ncmd";
+
+#[derive(Serialize, Deserialize, Default)]
+struct Req {
+    op: String,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    cwd: String,
+    #[serde(default)]
+    stdin: Option<String>,
+}
+
+// ------------------------------------------------------------------ client side
+
+fn connect() -> Result<File> {
+    for _ in 0..40 {
+        match OpenOptions::new().read(true).write(true).open(PIPE) {
+            Ok(f) => return Ok(f),
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) => crate::util::sleep_ms(25),
+            Err(_) => break,
+        }
+    }
+    bail!("this needs the ncmd service, which isn't running — set it up once from an elevated terminal: ncmd agent service on")
+}
+
+fn call(req: &Req) -> Result<i32> {
+    let mut p = connect()?;
+    let mut line = serde_json::to_vec(req)?;
+    line.push(b'\n');
+    p.write_all(&line)?;
+    print_frames(&mut p)
+}
+
+pub fn unlock(password: String) -> Result<i32> {
+    call(&Req { op: "unlock".into(), password: Some(password), ..Default::default() })
+}
+
+pub fn admin(args: Vec<String>) -> Result<i32> {
+    let stdin = if args.iter().any(|a| a == "-") && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s)?;
+        Some(s)
+    } else {
+        None
+    };
+    let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
+    call(&Req { op: "admin".into(), args, cwd, stdin, ..Default::default() })
+}
+
+// ------------------------------------------------------------------ setup (elevated)
+
+fn service_dir() -> PathBuf {
+    PathBuf::from(std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into())).join("ncmd").join("service")
+}
+
+struct Sc(SC_HANDLE);
+impl Drop for Sc {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseServiceHandle(self.0);
+        }
+    }
+}
+
+fn manager(access: u32) -> Result<Sc> {
+    Ok(Sc(unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), access) }.context("open the service manager (needs an elevated terminal)")?))
+}
+
+fn open(access: u32) -> Option<Sc> {
+    let m = manager(SC_MANAGER_CONNECT).ok()?;
+    unsafe { OpenServiceW(m.0, &h(NAME), access) }.ok().map(Sc)
+}
+
+fn state() -> Option<SERVICE_STATUS_CURRENT_STATE> {
+    let s = open(SERVICE_QUERY_STATUS)?;
+    let mut st = SERVICE_STATUS::default();
+    unsafe { QueryServiceStatus(s.0, &mut st) }.ok()?;
+    Some(st.dwCurrentState)
+}
+
+fn stop_and_wait(s: &Sc) {
+    let mut st = SERVICE_STATUS::default();
+    unsafe {
+        let _ = ControlService(s.0, SERVICE_CONTROL_STOP, &mut st);
+    }
+    for _ in 0..50 {
+        if state().is_none_or(|x| x == SERVICE_STOPPED) {
+            return;
+        }
+        crate::util::sleep_ms(100);
+    }
+}
+
+pub fn allow_admin() -> bool {
+    crate::reg::get(PREFS, "AllowAdmin").ok().and_then(|v| v.data.as_u64()) == Some(1)
+}
+
+/// `ncmd agent service on [--allow-admin]`
+pub fn enable(allow_admin_cmds: bool) -> Result<String> {
+    if !crate::util::is_elevated() {
+        bail!("setting up the ncmd service needs an elevated terminal (or SSH as an admin)");
+    }
+    let dir = service_dir();
+    let exe = dir.join("ncmd.exe");
+    // stop a running one so its exe can be replaced
+    if let Some(s) = open(SERVICE_STOP | SERVICE_QUERY_STATUS) {
+        stop_and_wait(&s);
+    }
+    std::fs::create_dir_all(&dir)?;
+    let me = std::env::current_exe()?;
+    if me.canonicalize().ok() != exe.canonicalize().ok() {
+        std::fs::copy(&me, &exe).with_context(|| format!("copy to {}", exe.display()))?;
+    }
+    let cmd = format!("\"{}\" agent service-run", exe.display());
+    let m = manager(SC_MANAGER_ALL_ACCESS)?;
+    let svc = unsafe {
+        match OpenServiceW(m.0, &h(NAME), SERVICE_ALL_ACCESS) {
+            Ok(s) => {
+                ChangeServiceConfigW(s, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, &h(&cmd), PCWSTR::null(), None, PCWSTR::null(), PCWSTR::null(), PCWSTR::null(), &h("ncmd helper"))?;
+                s
+            }
+            Err(_) => CreateServiceW(
+                m.0,
+                &h(NAME),
+                &h("ncmd helper"),
+                SERVICE_ALL_ACCESS,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                &h(&cmd),
+                PCWSTR::null(),
+                None,
+                PCWSTR::null(),
+                PCWSTR::null(), // LocalSystem
+                PCWSTR::null(),
+            )
+            .context("create the service")?,
+        }
+    };
+    let svc = Sc(svc);
+    unsafe {
+        let desc = h("Lets ncmd unlock the screen (ncmd unlock) and run admin commands for the signed-in user (ncmd admin)");
+        let mut d = SERVICE_DESCRIPTIONW { lpDescription: PWSTR(desc.as_ptr() as *mut u16) };
+        let _ = ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_DESCRIPTION, Some(&mut d as *mut _ as *const c_void));
+    }
+    crate::reg::set(PREFS, "AllowAdmin", &[if allow_admin_cmds { "1" } else { "0" }.to_string()], crate::cli::types::RegType::Dword)?;
+    unsafe { StartServiceW(svc.0, None) }.context("start the service")?;
+    for _ in 0..50 {
+        if connect().is_ok() {
+            break;
+        }
+        crate::util::sleep_ms(100);
+    }
+    Ok(format!(
+        "ncmd service running ({})\n  ncmd unlock works now{}",
+        exe.display(),
+        if allow_admin_cmds { "; ncmd admin <command> runs commands elevated without a prompt" } else { " (ncmd admin is off; --allow-admin turns it on)" }
+    ))
+}
+
+pub fn disable() -> Result<String> {
+    if !crate::util::is_elevated() {
+        bail!("removing the ncmd service needs an elevated terminal");
+    }
+    let Some(s) = open(SERVICE_ALL_ACCESS) else { return Ok("the ncmd service isn't installed".into()) };
+    stop_and_wait(&s);
+    unsafe { DeleteService(s.0) }.context("remove the service")?;
+    drop(s);
+    let _ = crate::reg::delete_value(PREFS, "AllowAdmin");
+    let _ = std::fs::remove_dir_all(service_dir());
+    Ok("ncmd service removed".into())
+}
+
+pub fn status() -> String {
+    match state() {
+        None => "ncmd service: not installed (`ncmd agent service on` from an elevated terminal enables ncmd unlock / ncmd admin)".into(),
+        Some(s) if s == SERVICE_RUNNING => format!("ncmd service: running; ncmd admin {}", if allow_admin() { "allowed" } else { "off" }),
+        Some(_) => "ncmd service: installed but not running (`sc start ncmd` or `ncmd agent service on`)".into(),
+    }
+}
+
+// ------------------------------------------------------------------ the service itself
+
+static STOP: AtomicBool = AtomicBool::new(false);
+static mut STATUS_HANDLE: SERVICE_STATUS_HANDLE = SERVICE_STATUS_HANDLE(std::ptr::null_mut());
+
+fn report(state: SERVICE_STATUS_CURRENT_STATE) {
+    let st = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: state,
+        dwControlsAccepted: if state == SERVICE_RUNNING { SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN } else { 0 },
+        ..Default::default()
+    };
+    unsafe {
+        let _ = SetServiceStatus(STATUS_HANDLE, &st);
+    }
+}
+
+unsafe extern "system" fn control(ctrl: u32, _: u32, _: *mut c_void, _: *mut c_void) -> u32 {
+    if ctrl == SERVICE_CONTROL_STOP || ctrl == SERVICE_CONTROL_SHUTDOWN {
+        STOP.store(true, Relaxed);
+        report(SERVICE_STOP_PENDING);
+        // wake the pipe loop so it notices
+        let _ = OpenOptions::new().read(true).write(true).open(PIPE);
+    }
+    NO_ERROR.0
+}
+
+unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
+    unsafe {
+        let Ok(hnd) = RegisterServiceCtrlHandlerExW(&h(NAME), Some(control), None) else { return };
+        STATUS_HANDLE = hnd;
+    }
+    report(SERVICE_RUNNING);
+    info!("service: running");
+    if let Err(e) = serve() {
+        error!("service: {e:#}");
+    }
+    report(SERVICE_STOPPED);
+}
+
+/// `ncmd agent service-run` (started by the service manager).
+pub fn run() -> Result<()> {
+    let name = h(NAME);
+    let table = [SERVICE_TABLE_ENTRYW { lpServiceName: PWSTR(name.as_ptr() as *mut u16), lpServiceProc: Some(service_main) }, SERVICE_TABLE_ENTRYW::default()];
+    unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) }.context("this is run by the Windows service manager (use `ncmd agent service on`)")?;
+    Ok(())
+}
+
+fn serve() -> Result<()> {
+    // any signed-in user may connect; each request is checked against the caller's identity
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(&h("D:P(A;;GRGW;;;AU)(A;;GA;;;SY)(A;;GA;;;BA)"), SDDL_REVISION_1, &mut sd, None)? };
+    let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0, bInheritHandle: false.into() };
+    let name = h(PIPE);
+    while !STOP.load(Relaxed) {
+        let pipe = unsafe {
+            CreateNamedPipeW(&name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, PIPE_UNLIMITED_INSTANCES, 64 * 1024, 64 * 1024, 0, Some(&sa))
+        };
+        if pipe.is_invalid() {
+            bail!("CreateNamedPipe: {}", windows::core::Error::from_win32());
+        }
+        let connected = unsafe { ConnectNamedPipe(pipe, None) };
+        if let Err(e) = connected
+            && e.code() != ERROR_PIPE_CONNECTED.to_hresult()
+        {
+            unsafe {
+                let _ = CloseHandle(pipe);
+            }
+            continue;
+        }
+        if STOP.load(Relaxed) {
+            break;
+        }
+        let conn = unsafe { File::from_raw_handle(pipe.0) };
+        std::thread::spawn(move || {
+            if let Err(e) = handle(conn) {
+                warn!("service: {e:#}");
+            }
+        });
+    }
+    Ok(())
+}
+
+fn client_pid(f: &File) -> Result<u32> {
+    let mut pid = 0u32;
+    unsafe { GetNamedPipeClientProcessId(HANDLE(f.as_raw_handle()), &mut pid)? };
+    Ok(pid)
+}
+
+fn handle(conn: File) -> Result<()> {
+    let mut line = String::new();
+    BufReader::new(&conn).read_line(&mut line)?;
+    if line.trim().is_empty() {
+        return Ok(());
+    }
+    let req: Req = serde_json::from_str(&line).context("bad request")?;
+    let pid = client_pid(&conn)?;
+    let caller = crate::agent::user_sid(Some(pid)).context("who is asking")?;
+    let mut c = conn;
+    let r: Result<String> = match req.op.as_str() {
+        "unlock" => unlock_for(&caller, req.password.as_deref().unwrap_or_default()),
+        "admin" => {
+            if !allow_admin() {
+                Err(anyhow::anyhow!("ncmd admin is off on this PC (an admin can allow it: ncmd agent service on --allow-admin)"))
+            } else {
+                match run_admin(pid, &req, &mut c) {
+                    Ok(code) => {
+                        write_frame(&mut c, 3, &code.to_le_bytes())?;
+                        return Ok(());
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        "ping" => Ok("ok".into()),
+        other => Err(anyhow::anyhow!("unknown request '{other}'")),
+    };
+    match r {
+        Ok(msg) => {
+            if !msg.is_empty() {
+                write_frame(&mut c, 1, format!("{msg}\n").as_bytes())?;
+            }
+            write_frame(&mut c, 3, &0i32.to_le_bytes())?;
+        }
+        Err(e) => {
+            write_frame(&mut c, 2, format!("ncmd: {e:#}\n").as_bytes())?;
+            write_frame(&mut c, 3, &1i32.to_le_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ unlock
+
+/// Locked? (None: can't tell)
+fn session_locked(session: u32) -> Option<bool> {
+    unsafe {
+        let mut p = PWSTR::null();
+        let mut n = 0u32;
+        WTSQuerySessionInformationW(None, session, WTSSessionInfoEx, &mut p, &mut n).ok()?;
+        let info = &*(p.0 as *const WTSINFOEXW);
+        let flags = if info.Level == 1 { info.Data.WTSInfoExLevel1.SessionFlags } else { -1 };
+        WTSFreeMemory(p.0 as *mut c_void);
+        match flags {
+            0 => Some(true),  // WTS_SESSIONSTATE_LOCK
+            1 => Some(false), // WTS_SESSIONSTATE_UNLOCK
+            _ => None,
+        }
+    }
+}
+
+static FAILS: std::sync::Mutex<Vec<std::time::Instant>> = std::sync::Mutex::new(Vec::new());
+
+fn unlock_for(caller: &str, password: &str) -> Result<String> {
+    let session = unsafe { WTSGetActiveConsoleSessionId() };
+    let account = crate::agent::session_user(session).context("nobody is signed in on this PC's screen")?;
+    if crate::agent::account_sid(&account).as_deref() != Some(caller) {
+        bail!("only {account} can unlock their own session");
+    }
+    if session_locked(session) == Some(false) {
+        return Ok("the screen isn't locked".into());
+    }
+    {
+        let mut f = FAILS.lock().unwrap();
+        f.retain(|t| t.elapsed() < std::time::Duration::from_secs(60));
+        if f.len() >= 5 {
+            bail!("too many wrong passwords — wait a minute");
+        }
+    }
+    if password.is_empty() {
+        bail!("no password given");
+    }
+    let (domain, user) = account.split_once('\\').unwrap_or(("", &account));
+    let mut tok = HANDLE::default();
+    let ok = unsafe { LogonUserW(&h(user), &h(domain), &h(password), LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, &mut tok) };
+    let pin_like = password.chars().all(|c| c.is_ascii_digit()) && (4..=16).contains(&password.len());
+    match ok {
+        Ok(()) => unsafe {
+            let _ = CloseHandle(tok);
+        },
+        // a Windows Hello PIN can't be checked this way: type it as given
+        Err(_) if pin_like => info!("service: input looks like a PIN; typing it unchecked"),
+        Err(e) => {
+            FAILS.lock().unwrap().push(std::time::Instant::now());
+            crate::util::sleep_ms(1500);
+            debug!("service: LogonUser: {e}");
+            bail!("wrong password");
+        }
+    }
+    type_on_signin_screen(session, password)?;
+    for _ in 0..80 {
+        if session_locked(session) == Some(false) {
+            info!("service: session {session} unlocked");
+            return Ok("unlocked".into());
+        }
+        crate::util::sleep_ms(100);
+    }
+    bail!("typed it on the sign-in screen, but the session is still locked{}", if pin_like { " (if you use a PIN there, give the PIN)" } else { "" })
+}
+
+/// Start `ncmd agent unlock-helper` as SYSTEM on the session's sign-in desktop; it types `text`.
+fn type_on_signin_screen(session: u32, text: &str) -> Result<()> {
+    unsafe {
+        let mut me = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut me)?;
+        let mut tok = HANDLE::default();
+        let r = DuplicateTokenEx(me, TOKEN_ALL_ACCESS, None, SecurityImpersonation, TokenPrimary, &mut tok);
+        let _ = CloseHandle(me);
+        r?;
+        SetTokenInformation(tok, TokenSessionId, &session as *const u32 as *const c_void, 4)?;
+        // the password goes through a pipe on stdin, never on a command line
+        let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: std::ptr::null_mut(), bInheritHandle: true.into() };
+        let (mut rd, mut wr) = (HANDLE::default(), HANDLE::default());
+        CreatePipe(&mut rd, &mut wr, Some(&sa), 0)?;
+        SetHandleInformation(wr, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))?;
+        let exe = std::env::current_exe()?;
+        let mut cmd: Vec<u16> = format!("\"{}\" agent unlock-helper", exe.display()).encode_utf16().chain([0]).collect();
+        let desk: Vec<u16> = "winsta0\\Winlogon".encode_utf16().chain([0]).collect();
+        let si = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desk.as_ptr() as *mut u16),
+            dwFlags: STARTF_USESTDHANDLES,
+            hStdInput: rd,
+            hStdOutput: INVALID_HANDLE_VALUE,
+            hStdError: INVALID_HANDLE_VALUE,
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        let r = CreateProcessAsUserW(Some(tok), PCWSTR::null(), Some(PWSTR(cmd.as_mut_ptr())), None, None, true, CREATE_NO_WINDOW, None, PCWSTR::null(), &si, &mut pi);
+        let _ = CloseHandle(rd);
+        let _ = CloseHandle(tok);
+        if let Err(e) = r {
+            let _ = CloseHandle(wr);
+            bail!("start the sign-in helper: {e}");
+        }
+        let mut w = File::from_raw_handle(wr.0);
+        let _ = w.write_all(format!("{text}\n").as_bytes());
+        drop(w);
+        WaitForSingleObject(pi.hProcess, 20_000);
+        let mut code = 1u32;
+        let _ = GetExitCodeProcess(pi.hProcess, &mut code);
+        let _ = CloseHandle(pi.hProcess);
+        let _ = CloseHandle(pi.hThread);
+        if code != 0 {
+            bail!("the sign-in helper failed (exit {code}; see the service log)");
+        }
+    }
+    Ok(())
+}
+
+fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
+    let mut i = INPUT { r#type: INPUT_KEYBOARD, ..Default::default() };
+    i.Anonymous.ki = KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() };
+    i
+}
+
+fn unicode(c: u16, up: bool) -> INPUT {
+    let mut i = INPUT { r#type: INPUT_KEYBOARD, ..Default::default() };
+    i.Anonymous.ki = KEYBDINPUT { wScan: c, dwFlags: KEYEVENTF_UNICODE | if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() };
+    i
+}
+
+fn send(inputs: &[INPUT]) {
+    unsafe {
+        SendInput(inputs, size_of::<INPUT>() as i32);
+    }
+    crate::util::sleep_ms(15);
+}
+
+/// `ncmd agent unlock-helper`: runs as SYSTEM on the sign-in desktop, types stdin's line.
+pub fn unlock_helper() -> Result<()> {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let text = line.trim_end_matches(['\r', '\n']);
+    unsafe {
+        if let Ok(d) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(GENERIC_ALL.0)) {
+            let _ = SetThreadDesktop(d);
+        }
+    }
+    // a modifier tap lifts the lock-screen picture without typing anything
+    send(&[key(VK_CONTROL, false), key(VK_CONTROL, true)]);
+    crate::util::sleep_ms(1500);
+    // clear whatever is in the box, type, Enter
+    send(&[key(VK_CONTROL, false), key(VK_A, false), key(VK_A, true), key(VK_CONTROL, true)]);
+    send(&[key(VK_BACK, false), key(VK_BACK, true)]);
+    for u in text.encode_utf16() {
+        send(&[unicode(u, false), unicode(u, true)]);
+    }
+    send(&[key(VK_RETURN, false), key(VK_RETURN, true)]);
+    Ok(())
+}
+
+// ------------------------------------------------------------------ admin
+
+/// Run ncmd with the caller's elevated token, streaming its output to `out`.
+fn run_admin(pid: u32, req: &Req, out: &mut File) -> Result<i32> {
+    if req.args.is_empty() {
+        bail!("give the command: ncmd admin <command>");
+    }
+    info!("service: admin {:?} for pid {pid}", req.args);
+    unsafe {
+        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
+        let mut tok = HANDLE::default();
+        let r = OpenProcessToken(proc, TOKEN_QUERY | TOKEN_DUPLICATE, &mut tok);
+        let _ = CloseHandle(proc);
+        r?;
+        // the elevated half of a split admin token (none: already elevated, or not an admin)
+        let mut linked = TOKEN_LINKED_TOKEN::default();
+        let mut n = 0u32;
+        let elevated = if GetTokenInformation(tok, TokenLinkedToken, Some(&mut linked as *mut _ as *mut c_void), size_of::<TOKEN_LINKED_TOKEN>() as u32, &mut n).is_ok() {
+            let _ = CloseHandle(tok);
+            linked.LinkedToken
+        } else {
+            tok
+        };
+        let mut el = TOKEN_ELEVATION::default();
+        let _ = GetTokenInformation(elevated, TokenElevation, Some(&mut el as *mut _ as *mut c_void), size_of::<TOKEN_ELEVATION>() as u32, &mut n);
+        if el.TokenIsElevated == 0 {
+            let _ = CloseHandle(elevated);
+            bail!("your account isn't an administrator");
+        }
+        let mut primary = HANDLE::default();
+        let r = DuplicateTokenEx(elevated, TOKEN_ALL_ACCESS, None, SecurityImpersonation, TokenPrimary, &mut primary);
+        let _ = CloseHandle(elevated);
+        r?;
+        let mut env: *mut c_void = std::ptr::null_mut();
+        let _ = CreateEnvironmentBlock(&mut env, Some(primary), false);
+
+        let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: std::ptr::null_mut(), bInheritHandle: true.into() };
+        let mk = || -> Result<(HANDLE, HANDLE)> {
+            let (mut r, mut w) = (HANDLE::default(), HANDLE::default());
+            CreatePipe(&mut r, &mut w, Some(&sa), 0)?;
+            Ok((r, w))
+        };
+        let (in_r, in_w) = mk()?;
+        let (out_r, out_w) = mk()?;
+        let (err_r, err_w) = mk()?;
+        for x in [in_w, out_r, err_r] {
+            SetHandleInformation(x, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0))?;
+        }
+        let exe = std::env::current_exe()?;
+        let line = std::iter::once(exe.display().to_string()).chain(req.args.iter().cloned()).map(|a| crate::util::quote_arg(&a)).collect::<Vec<_>>().join(" ");
+        let mut cmd: Vec<u16> = line.encode_utf16().chain([0]).collect();
+        let desk: Vec<u16> = "winsta0\\default".encode_utf16().chain([0]).collect();
+        let si = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, lpDesktop: PWSTR(desk.as_ptr() as *mut u16), dwFlags: STARTF_USESTDHANDLES, hStdInput: in_r, hStdOutput: out_w, hStdError: err_w, ..Default::default() };
+        let cwd = if Path::new(&req.cwd).is_dir() { Some(h(&req.cwd)) } else { None };
+        let mut pi = PROCESS_INFORMATION::default();
+        let r = CreateProcessAsUserW(
+            Some(primary),
+            PCWSTR::null(),
+            Some(PWSTR(cmd.as_mut_ptr())),
+            None,
+            None,
+            true,
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            if env.is_null() { None } else { Some(env as *const c_void) },
+            cwd.as_ref().map_or(PCWSTR::null(), |c| PCWSTR(c.as_ptr())),
+            &si,
+            &mut pi,
+        );
+        if !env.is_null() {
+            let _ = DestroyEnvironmentBlock(env);
+        }
+        let _ = CloseHandle(primary);
+        for x in [in_r, out_w, err_w] {
+            let _ = CloseHandle(x);
+        }
+        if let Err(e) = r {
+            for x in [in_w, out_r, err_r] {
+                let _ = CloseHandle(x);
+            }
+            bail!("start the command elevated: {e}");
+        }
+        let mut w_in = File::from_raw_handle(in_w.0);
+        if let Some(s) = &req.stdin {
+            let _ = w_in.write_all(s.as_bytes());
+        }
+        drop(w_in);
+        // both output pipes into the caller's frames
+        let sink = std::sync::Arc::new(std::sync::Mutex::new(out.try_clone()?));
+        let pump = |hnd: HANDLE, kind: u8| {
+            let sink = sink.clone();
+            let raw = hnd.0 as usize;
+            std::thread::spawn(move || {
+                let mut f = File::from_raw_handle(raw as *mut c_void);
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = f.read(&mut buf) {
+                    if n == 0 || write_frame(&mut *sink.lock().unwrap(), kind, &buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        let t1 = pump(out_r, 1);
+        let t2 = pump(err_r, 2);
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        let mut code = 1u32;
+        let _ = GetExitCodeProcess(pi.hProcess, &mut code);
+        let _ = CloseHandle(pi.hProcess);
+        let _ = CloseHandle(pi.hThread);
+        let _ = t1.join();
+        let _ = t2.join();
+        Ok(code as i32)
+    }
+}

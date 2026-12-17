@@ -43,10 +43,10 @@ impl Ex {
 
 /// Commands that exist only on Windows. On Linux they explain how to run them on a Windows PC
 /// (`ncmd @<pc> …`), and help lists them at the bottom in that form.
-const WINDOWS_ONLY: &[&str] = &["reg", "refresh", "screensaver", "exec --as", "win click-button", "win send-msg", "win post-msg", "win flash", "shell --set-default"];
+const WINDOWS_ONLY: &[&str] = &["admin", "agent service", "reg", "refresh", "screensaver", "exec --as", "win click-button", "win send-msg", "win post-msg", "win flash", "shell --set-default"];
 
 /// Commands that exist only on Linux (listed on Windows in `ncmd @<pc> …` form).
-const LINUX_ONLY: &[&str] = &["unlock", "workspace", "win float", "win pin", "dnd", "night-light", "drive"];
+const LINUX_ONLY: &[&str] = &[ "workspace", "win float", "win pin", "dnd", "night-light", "drive"];
 
 fn linux_only(cmd: &str) -> bool {
     LINUX_ONLY.iter().any(|w| cmd == *w || cmd.starts_with(&format!("{w} ")))
@@ -241,6 +241,8 @@ static EXAMPLES: &[Ex] = &[
     ex(SETUP, "update", "update to the latest release (checksum-verified)"),
     ex(SETUP, "agent start", "start the agent now (it normally starts at logon)"),
     ex(SETUP, "agent autostart off", "don't start the agent at logon (on turns it back on)"),
+    ex(SETUP, "agent service on", "Windows: the service behind `unlock` (and `admin` with --allow-admin); elevated"),
+    ex(SETUP, "admin reg set HKLM\\Software\\X Y 1", "run a command as administrator without a prompt (Windows, opt-in)"),
 
     ex(DIAG, "diag", "system info to paste into a bug report"),
     ex(DIAG, "log show", "recent runs and errors"),

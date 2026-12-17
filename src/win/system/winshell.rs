@@ -115,8 +115,80 @@ fn command_for(sh: &Shell, script: &str, temp: &mut Option<PathBuf>) -> Result<C
     } else {
         c.args(["-c", script]); // e.g. bash / nu / fish
     }
-    c.stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    // Windows PowerShell serialises its error stream as CLIXML when stderr is redirected (always,
+    // remotely): pipe it and turn that back into plain text
+    let err = if sh.is_powershell() { Stdio::piped() } else { Stdio::inherit() };
+    c.stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(err);
     Ok(c)
+}
+
+/// `#< CLIXML <Objs …><S S="Error">text_x000D__x000A_</S>…</Objs>` -> the error text.
+fn decode_clixml(xml: &str) -> String {
+    let mut out = String::new();
+    let mut rest = xml;
+    const TAG: &str = "<S S=\"Error\">";
+    while let Some(i) = rest.find(TAG) {
+        rest = &rest[i + TAG.len()..];
+        let Some(j) = rest.find("</S>") else { break };
+        out.push_str(&unescape(&rest[..j]));
+        rest = &rest[j + 4..];
+    }
+    out
+}
+
+fn unescape(s: &str) -> String {
+    // _xHHHH_ escapes, then XML entities
+    let mut o = String::new();
+    let mut i = 0;
+    let b = s.as_bytes();
+    while i < s.len() {
+        if b[i] == b'_' && i + 7 <= s.len() && b[i + 1] == b'x' && b[i + 6] == b'_'
+            && let Ok(n) = u32::from_str_radix(&s[i + 2..i + 6], 16)
+            && let Some(c) = char::from_u32(n)
+        {
+            o.push(c);
+            i += 7;
+            continue;
+        }
+        let c = s[i..].chars().next().unwrap();
+        o.push(c);
+        i += c.len_utf8();
+    }
+    o.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+/// Copy the child's stderr to ours, decoding CLIXML blocks.
+fn pump_stderr(r: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        use std::io::{BufRead, Write};
+        let mut err = std::io::stderr();
+        let mut xml: Option<String> = None;
+        for line in std::io::BufReader::new(r).split(b'\n').map_while(Result::ok) {
+            let l = String::from_utf8_lossy(&line).to_string();
+            if l.trim_end() == "#< CLIXML" {
+                xml = Some(String::new());
+                continue;
+            }
+            if let Some(buf) = xml.as_mut() {
+                buf.push_str(&l);
+                if let Some(end) = buf.find("</Objs>") {
+                    let (block, tail) = buf.split_at(end + 7);
+                    let _ = err.write_all(decode_clixml(block).as_bytes());
+                    let tail = tail.to_string();
+                    xml = None;
+                    if !tail.trim().is_empty() {
+                        let _ = writeln!(err, "{tail}");
+                    }
+                }
+                continue;
+            }
+            let _ = err.write_all(&line);
+            let _ = err.write_all(b"\n");
+        }
+        if let Some(buf) = xml {
+            let _ = err.write_all(decode_clixml(&buf).as_bytes());
+        }
+    })
 }
 
 /// Run `script`; returns its exit code. `using` overrides the default shell for this call.
@@ -140,7 +212,11 @@ pub fn run(script: &str, using: Option<&str>) -> Result<i32> {
         let r = c.spawn();
         let r = match r {
             Ok(mut child) => {
+                let pump = child.stderr.take().map(pump_stderr);
                 let st = child.wait().context("wait for shell")?;
+                if let Some(p) = pump {
+                    let _ = p.join();
+                }
                 if let Some(t) = temp {
                     let _ = std::fs::remove_file(t);
                 }
@@ -175,6 +251,12 @@ fn base64(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clixml() {
+        let x = r#"<Objs Version="1.1.0.1" xmlns="x"><S S="Error">At line:2 char:23_x000D__x000A_</S><S S="Error">+ a &amp;&amp; b &gt;nul_x000D__x000A_</S></Objs>"#;
+        assert_eq!(decode_clixml(x), "At line:2 char:23\r\n+ a && b >nul\r\n");
+    }
 
     #[test]
     fn b64() {

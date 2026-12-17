@@ -155,6 +155,12 @@ pub enum Cmd {
     /// USB / removable drives (Linux): list, mount, unmount, eject
     #[command(subcommand)]
     Drive(DriveCmd),
+    /// Run a command as administrator without a UAC prompt (Windows; needs
+    /// `ncmd agent service on --allow-admin`): `ncmd admin reg set HKLM\\… …`
+    Admin {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        command: Vec<String>,
+    },
     /// Interactive shell on another PC, like SSH: `ncmd root gamingpc` (or `ncmd @gamingpc root`)
     Root {
         /// PC you logged in to (default: your default PC)
@@ -445,6 +451,21 @@ pub enum AgentCmd {
     Stop,
     /// Start the agent now (it normally starts at logon)
     Start,
+    /// Windows: the ncmd service (SYSTEM) for `ncmd unlock` and `ncmd admin`: on / off; nothing = show.
+    /// Needs an elevated terminal.
+    Service {
+        #[arg(value_enum)]
+        state: Option<crate::util::OnOff>,
+        /// Also let `ncmd admin <command>` run commands elevated without a prompt
+        #[arg(long)]
+        allow_admin: bool,
+    },
+    /// (internal) the service process, started by Windows
+    #[command(hide = true)]
+    ServiceRun,
+    /// (internal) types on the sign-in screen for `ncmd unlock`
+    #[command(hide = true)]
+    UnlockHelper,
 }
 
 // ------------------------------------------------------------------ reg / ini / service / shortcut

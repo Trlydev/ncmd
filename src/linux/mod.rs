@@ -580,6 +580,7 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
             let script = if command.len() == 1 && command[0] == "-" { read_input("-")? } else { command.join(" ") };
             return service::shell(&script, using.as_deref());
         }
+        Cmd::Admin { .. } => bail!("on Linux use sudo (or `ncmd exec --elevate <program>` for a polkit prompt); `ncmd admin` is for Windows PCs (ncmd @<pc> admin …)"),
         Cmd::Workspace { name: None, window: None, .. } => {
             let l = wm::workspaces()?;
             if json {
@@ -757,6 +758,9 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
                 }
             }
             AgentCmd::Stop => agent::stop()?,
+            AgentCmd::Service { .. } | AgentCmd::ServiceRun | AgentCmd::UnlockHelper => {
+                bail!("Linux doesn't need the ncmd service: `ncmd unlock` works without it (for admin rights use sudo)")
+            }
             AgentCmd::Start => match agent::status() {
                 (true, st) => println!("{st}"),
                 _ => println!("{}", agent::start()?),

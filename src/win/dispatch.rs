@@ -191,6 +191,16 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
                 );
             }
             AgentCmd::Stop => agent::stop()?,
+            AgentCmd::Service { state: None, .. } => println!("{}", agent::service::status()),
+            AgentCmd::Service { state: Some(st), allow_admin } => {
+                if st == util::OnOff::On {
+                    println!("{}", agent::service::enable(allow_admin)?)
+                } else {
+                    println!("{}", agent::service::disable()?)
+                }
+            }
+            AgentCmd::ServiceRun => agent::service::run()?,
+            AgentCmd::UnlockHelper => agent::service::unlock_helper()?,
             AgentCmd::Start => {
                 if let (true, st) = agent::status() {
                     println!("{st}");
@@ -214,10 +224,11 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
         Cmd::Dnd { .. } => return Err(linux_only("dnd", args)),
         Cmd::NightLight { .. } => return Err(linux_only("night-light", args)),
         Cmd::Drive(_) => return Err(linux_only("drive", args)),
-        Cmd::Unlock => bail!(
-            "unlocking Windows isn't supported yet: its sign-in screen only takes input from a SYSTEM \
-             service, which ncmd doesn't install (yet). `ncmd unlock` works on Linux PCs (ncmd @<pc> unlock)"
-        ),
+        Cmd::Unlock => {
+            let pw = ncmd_client::secret_for(args, "this PC")?.context("no password given")?;
+            return crate::agent::service::unlock(pw);
+        }
+        Cmd::Admin { command } => return crate::agent::service::admin(command),
         Cmd::Vol(v) => match v {
             VolCmd::Get(d) => {
                 let s = audio::get(d.mic, d.device.as_deref())?;

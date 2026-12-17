@@ -71,7 +71,7 @@ pub fn current_session() -> u32 {
 // ------------------------------------------------------------------ identity
 
 /// String SID of the user a process runs as (current process if `pid` is None).
-fn user_sid(pid: Option<u32>) -> Result<String> {
+pub(crate) fn user_sid(pid: Option<u32>) -> Result<String> {
     unsafe {
         let proc = match pid {
             None => GetCurrentProcess(),
@@ -439,7 +439,7 @@ fn wait_gone() {
     }
 }
 
-fn session_user(session: u32) -> Option<String> {
+pub(crate) fn session_user(session: u32) -> Option<String> {
     let q = |class| unsafe {
         let mut p = PWSTR::null();
         let mut n = 0u32;
@@ -457,7 +457,7 @@ fn session_user(session: u32) -> Option<String> {
 
 /// String SID of an account name like "PC\\user" (names differ by context: an SSH session may say
 /// WORKGROUP\\user where Windows says PCNAME\\user, so accounts are compared by SID).
-fn account_sid(account: &str) -> Option<String> {
+pub(crate) fn account_sid(account: &str) -> Option<String> {
     unsafe {
         let (mut sid_len, mut dom_len) = (0u32, 0u32);
         let mut use_ = SID_NAME_USE::default();
