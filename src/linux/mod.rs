@@ -1,5 +1,6 @@
 //! The Linux implementation: what ncmd does on a Linux PC.
 pub mod audio;
+pub mod ddc;
 pub mod desktop;
 pub mod files;
 pub mod input;
@@ -258,7 +259,35 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
                     }
                 }
             }
-            MonitorCmd::Input { .. } => bail!("monitor input switching on Linux is coming with DDC/CI support"),
+            MonitorCmd::Input { input: None, monitor } => {
+                let l = ddc::get_inputs(monitor)?;
+                if json {
+                    print_json(&l)
+                } else {
+                    for m in l {
+                        println!("monitor {} {:<28} input {}", m.monitor, m.name, m.current)
+                    }
+                }
+            }
+            MonitorCmd::Input { input: Some(i), monitor } => eprintln!("{}", ddc::set_input(monitor, &i)?),
+        },
+        Cmd::Brightness(b) => match b {
+            BrightnessCmd::Get { monitor } => {
+                let l = ddc::get_brightness(monitor)?;
+                if json {
+                    print_json(&l)
+                } else {
+                    for x in l {
+                        println!("{:>3}%  {}", x.percent, x.source)
+                    }
+                }
+            }
+            BrightnessCmd::Set { percent, monitor } => {
+                ddc::set_brightness(monitor, percent, false)?;
+            }
+            BrightnessCmd::Change { delta, monitor } => {
+                ddc::set_brightness(monitor, delta, true)?;
+            }
         },
         Cmd::SetDisplay(s) => {
             let (w, h) = match &s.resolution {

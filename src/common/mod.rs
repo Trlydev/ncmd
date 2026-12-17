@@ -3,4 +3,5 @@
 pub mod log;
 #[cfg(windows)]
 pub mod com;
+pub mod monitor_input;
 pub mod util;
