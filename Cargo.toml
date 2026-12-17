@@ -27,6 +27,8 @@ windows-core = "0.61"
 version = "0.61"
 features = [
     "Devices_Radios",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_System_Ioctl",
     "Foundation",
     "Foundation_Collections",
     "Media_Control",

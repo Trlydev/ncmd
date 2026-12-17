@@ -46,7 +46,7 @@ impl Ex {
 const WINDOWS_ONLY: &[&str] = &["admin", "agent service", "reg", "refresh", "screensaver", "exec --as", "win click-button", "win send-msg", "win post-msg", "win flash", "shell --set-default"];
 
 /// Commands that exist only on Linux (listed on Windows in `ncmd @<pc> …` form).
-const LINUX_ONLY: &[&str] = &[ "workspace", "win float", "win pin", "dnd", "night-light", "drive"];
+const LINUX_ONLY: &[&str] = &["win float"];
 
 fn linux_only(cmd: &str) -> bool {
     LINUX_ONLY.iter().any(|w| cmd == *w || cmd.starts_with(&format!("{w} ")))

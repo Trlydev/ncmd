@@ -105,12 +105,6 @@ fn needs_desktop(c: &Cmd) -> bool {
     )
 }
 
-/// A command that only exists on Linux: say how to run it on a Linux PC instead of "not found".
-fn linux_only(name: &str, args: &[String]) -> anyhow::Error {
-    let rest = args.iter().skip_while(|a| a.starts_with('-')).cloned().collect::<Vec<_>>().join(" ");
-    anyhow::anyhow!("`{name}` is a Linux command — to use it on a Linux PC: ncmd @<pc> {rest}")
-}
-
 pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
     if needs_desktop(&cmd) && !agent::relayed() && std::env::var_os("NCMD_NO_RELAY").is_none() && !agent::has_desktop() {
         return agent::relay(args);
@@ -254,7 +248,26 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
         Cmd::Workspace { name: None, window: Some(_), .. } => bail!("say which desktop: ncmd workspace 2 --move active"),
         Cmd::Dnd { state } => println!("{}", crate::win::desktop::look::dnd(state)?),
         Cmd::NightLight { value } => eprintln!("{}", crate::win::desktop::look::night_light(&value)?),
-        Cmd::Drive(_) => return Err(linux_only("drive", args)),
+        Cmd::Drive(d) => {
+            use crate::win::system::drive;
+            match d {
+                DriveCmd::List => {
+                    let l = drive::drives()?;
+                    if json {
+                        print_json(&l)
+                    } else if l.is_empty() {
+                        println!("no USB / removable drives");
+                    } else {
+                        for x in l {
+                            println!("{:<12} {:<16} {:>7} {:<6} {}", x.device, if x.label.is_empty() { "-" } else { &x.label }, x.size, x.fstype, if x.mountpoint.is_empty() { "(no drive letter)" } else { &x.mountpoint });
+                        }
+                    }
+                }
+                DriveCmd::Mount { name } => println!("{}", drive::mount(name.as_deref())?),
+                DriveCmd::Unmount { name } => eprintln!("{}", drive::unmount(name.as_deref())?),
+                DriveCmd::Eject { name } => eprintln!("{}", drive::eject(name.as_deref())?),
+            }
+        }
         Cmd::Unlock => {
             let pw = ncmd_client::secret_for(args, "this PC")?.context("no password given")?;
             return crate::agent::service::unlock(pw);
