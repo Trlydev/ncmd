@@ -123,6 +123,19 @@ pub enum Cmd {
         #[arg(long, requires = "window")]
         follow: bool,
     },
+    /// Do-not-disturb for notifications (Linux): on / off / toggle; nothing = show
+    Dnd {
+        #[arg(value_enum)]
+        state: Option<Toggle>,
+    },
+    /// Warmer screen colours (Linux): `ncmd night-light 4000`, `on`, `off`
+    NightLight {
+        /// Colour temperature in K (6500 = neutral, lower = warmer), on (4000) or off
+        value: String,
+    },
+    /// USB / removable drives (Linux): list, mount, unmount, eject
+    #[command(subcommand)]
+    Drive(DriveCmd),
     /// Interactive shell on another PC, like SSH: `ncmd root gamingpc` (or `ncmd @gamingpc root`)
     Root {
         /// PC you logged in to (default: your default PC)
@@ -1113,6 +1126,20 @@ pub enum LogCmd {
     Open,
     /// Delete the log
     Clear,
+}
+
+#[derive(Subcommand)]
+pub enum DriveCmd {
+    /// Removable drives and where they're mounted
+    #[command(alias = "ls")]
+    List,
+    /// Mount (no name: the only one plugged in)
+    Mount { name: Option<String> },
+    /// Unmount
+    #[command(alias = "umount")]
+    Unmount { name: Option<String> },
+    /// Unmount everything on it and power it off: safe to pull out
+    Eject { name: Option<String> },
 }
 
 #[derive(Subcommand)]

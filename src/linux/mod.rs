@@ -2,6 +2,7 @@
 pub mod agent;
 pub mod audio;
 pub mod ddc;
+pub mod extras;
 pub mod desktop;
 pub mod files;
 pub mod input;
@@ -59,6 +60,9 @@ fn needs_desktop(cmd: &Cmd) -> bool {
             | Cmd::SetDisplay(_)
             | Cmd::Lock
             | Cmd::Workspace { .. }
+            | Cmd::Dnd { .. }
+            | Cmd::NightLight { .. }
+            | Cmd::Drive(_)
             | Cmd::Unlock
             | Cmd::Sleep { .. }
             | Cmd::Hibernate { .. }
@@ -589,6 +593,25 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
             }
         }
         Cmd::Workspace { name: None, window: Some(_), .. } => bail!("say which workspace: ncmd workspace 3 --move active"),
+        Cmd::Dnd { state } => println!("{}", extras::dnd(state)?),
+        Cmd::NightLight { value } => eprintln!("{}", extras::night_light(&value)?),
+        Cmd::Drive(d) => match d {
+            DriveCmd::List => {
+                let l = extras::drives()?;
+                if json {
+                    print_json(&l)
+                } else if l.is_empty() {
+                    println!("no USB / removable drives");
+                } else {
+                    for x in l {
+                        println!("{:<12} {:<16} {:>7} {:<6} {}", x.device, if x.label.is_empty() { "-" } else { &x.label }, x.size, x.fstype, if x.mountpoint.is_empty() { "(not mounted)" } else { &x.mountpoint });
+                    }
+                }
+            }
+            DriveCmd::Mount { name } => println!("{}", extras::mount(name.as_deref())?),
+            DriveCmd::Unmount { name } => eprintln!("{}", extras::unmount(name.as_deref())?),
+            DriveCmd::Eject { name } => eprintln!("{}", extras::eject(name.as_deref())?),
+        },
         Cmd::Lock => power::lock()?,
         Cmd::Unlock => {
             let pw = ncmd_client::secret_for(args, "this PC")?.context("no password given")?;

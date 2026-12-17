@@ -46,7 +46,7 @@ impl Ex {
 const WINDOWS_ONLY: &[&str] = &["reg", "refresh", "screensaver", "exec --as", "win click-button", "win send-msg", "win post-msg", "win flash", "shell --set-default"];
 
 /// Commands that exist only on Linux (listed on Windows in `ncmd @<pc> …` form).
-const LINUX_ONLY: &[&str] = &["unlock"];
+const LINUX_ONLY: &[&str] = &["unlock", "workspace", "win float", "win pin", "dnd", "night-light", "drive"];
 
 fn linux_only(cmd: &str) -> bool {
     LINUX_ONLY.iter().any(|w| cmd == *w || cmd.starts_with(&format!("{w} ")))
@@ -139,6 +139,13 @@ static EXAMPLES: &[Ex] = &[
     nx(DISP, "brightness set 50", "set screen brightness (laptops and external monitors)", &["setbrightness"], "External monitors work too (DDC/CI)."),
     nx(DISP, "lock", "lock the PC", &["lockws"], ""),
     ex(DISP, "unlock", "unlock the screen (asks for your password every time)"),
+    ex(DISP, "night-light 4000", "warmer screen colours (off turns it off)"),
+    ex(WIN, "workspace 3", "switch workspace (no number: list them)"),
+    ex(WIN, "workspace 2 --move active", "send a window to another workspace (--follow goes along)"),
+    ex(WIN, "win float active", "float / tile a window (on, off, toggle)"),
+    ex(WIN, "win pin active on", "show a window on every workspace"),
+    ex(UI, "dnd on", "do-not-disturb: hold notifications (off, toggle; nothing = show)"),
+    ex(SYS, "drive eject", "unmount and power off the USB drive (list, mount, unmount)"),
     nx(DISP, "sleep", "put the PC to sleep", &["standby"], ""),
     nx(DISP, "shutdown", "shut down (reboot / logoff work the same way)", &["exitwin"], "exitwin poweroff = shutdown, exitwin reboot = reboot, exitwin logoff = logoff; add --force."),
     nx(DISP, "set-display 1920x1080 --hz 144", "change resolution / refresh rate", &["setdisplay"], ""),

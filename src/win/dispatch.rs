@@ -205,6 +205,9 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
         },
         Cmd::Help { topic } => help::help(&topic),
         Cmd::Workspace { .. } => return Err(linux_only("workspace", args)),
+        Cmd::Dnd { .. } => return Err(linux_only("dnd", args)),
+        Cmd::NightLight { .. } => return Err(linux_only("night-light", args)),
+        Cmd::Drive(_) => return Err(linux_only("drive", args)),
         Cmd::Unlock => bail!(
             "unlocking Windows isn't supported yet: its sign-in screen only takes input from a SYSTEM \
              service, which ncmd doesn't install (yet). `ncmd unlock` works on Linux PCs (ncmd @<pc> unlock)"
