@@ -12,6 +12,7 @@ pub mod service;
 pub mod setup;
 pub mod sys;
 pub mod wm;
+pub mod xkb;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;

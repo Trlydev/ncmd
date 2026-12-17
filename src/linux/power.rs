@@ -88,7 +88,7 @@ pub fn unlock(password: &str) -> Result<String> {
     if gone(5000) {
         return Ok("unlocked".into());
     }
-    bail!("{name} is still locked — the password is right, so its keyboard layout may differ from US (ncmd types US key positions)")
+    bail!("{name} is still locked although the password is right — is its keyboard layout different from the desktop's?")
 }
 
 pub fn sleep(force: bool) -> Result<()> {

@@ -36,8 +36,8 @@ use linux::{agent, dispatch};
 pub use win::dispatch::{dispatch, run_args};
 
 /// `ncmd @pc …` / `ncmd run …`: forward the command untouched — the other PC decides what it means.
-fn forward(target: Option<&str>, rest: &[String]) -> ExitCode {
-    log::init(false);
+fn forward(target: Option<&str>, rest: &[String], verbose: bool) -> ExitCode {
+    log::init(verbose);
     let r = if rest.is_empty() {
         Err(anyhow::anyhow!("give the command to run, e.g. `ncmd {} vol mute`", target.map_or("run".to_string(), |t| format!("@{t}"))))
     } else {
@@ -70,12 +70,19 @@ fn main() -> ExitCode {
         help::overview();
         return ExitCode::SUCCESS;
     }
-    // `ncmd @gamingpc vol mute` / `ncmd run vol mute` (default PC): run on another PC
-    if let Some(t) = raw[0].strip_prefix('@') {
-        return forward(Some(t), &raw[1..]);
-    }
-    if raw[0] == "run" {
-        return forward(None, &raw[1..]);
+    // `ncmd @gamingpc vol mute` / `ncmd run vol mute` (default PC): run on another PC.
+    // Global flags in front (`ncmd -v run …`, `ncmd --json @pc …`) go along to that PC.
+    let lead = raw.iter().take_while(|a| matches!(a.as_str(), "-v" | "--verbose" | "--json")).count();
+    if let Some(first) = raw.get(lead) {
+        let target = if let Some(t) = first.strip_prefix('@') { Some(Some(t)) } else if first == "run" { Some(None) } else { None };
+        if let Some(t) = target {
+            let verbose = raw[..lead].iter().any(|a| a != "--json");
+            let mut rest: Vec<String> = raw[lead + 1..].to_vec();
+            if !rest.is_empty() {
+                rest.splice(0..0, raw[..lead].iter().cloned());
+            }
+            return forward(t, &rest, verbose);
+        }
     }
     let cli = match Cli::try_parse() {
         Ok(c) => c,

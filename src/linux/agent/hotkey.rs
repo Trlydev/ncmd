@@ -355,6 +355,13 @@ fn evdev_start() -> Result<()> {
     std::thread::spawn(|| {
         let mut watching: HashSet<PathBuf> = HashSet::new();
         let live = std::sync::Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
+        // new keyboards (USB, Bluetooth, virtual) are noticed at once: inotify on /dev/input
+        // (IN_ATTRIB too: udev sets the group a moment after the node appears)
+        let ino = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+        if ino >= 0 {
+            let dir = std::ffi::CString::new("/dev/input").unwrap();
+            unsafe { libc::inotify_add_watch(ino, dir.as_ptr(), libc::IN_CREATE | libc::IN_ATTRIB) };
+        }
         loop {
             if let Ok(rd) = std::fs::read_dir("/dev/input") {
                 for e in rd.flatten() {
@@ -376,7 +383,19 @@ fn evdev_start() -> Result<()> {
                     });
                 }
             }
-            std::thread::sleep(std::time::Duration::from_secs(3));
+            if ino < 0 {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                continue;
+            }
+            // wait for a change (or rescan every 30 s anyway)
+            let mut p = libc::pollfd { fd: ino, events: libc::POLLIN, revents: 0 };
+            if unsafe { libc::poll(&mut p, 1, 30_000) } > 0 {
+                let mut buf = [0u8; 4096];
+                unsafe { libc::read(ino, buf.as_mut_ptr() as *mut _, buf.len()) };
+                // a node that reappears may now be a keyboard
+                watching.clear();
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
         }
     });
     Ok(())

@@ -380,6 +380,25 @@ pub struct Brightness {
     pub percent: u32,
 }
 
+/// DDC/CI brightness (VCP 0x10) as (current, max); the standard command most monitors obey.
+/// Falls back to the high-level API (which some drivers implement differently).
+fn ddc_brightness(h: HANDLE) -> Option<(u32, u32, bool)> {
+    unsafe {
+        let (mut cur, mut max) = (0u32, 0u32);
+        if GetVCPFeatureAndVCPFeatureReply(h, 0x10, None, &mut cur, Some(&mut max)) != 0 && max > 0 {
+            debug!("ddc: VCP 0x10 -> cur={cur} max={max}");
+            return Some((cur, max, true));
+        }
+        let (mut lo, mut c, mut hi) = (0u32, 0u32, 0u32);
+        if GetMonitorBrightness(h, &mut lo, &mut c, &mut hi) != 0 && hi > lo {
+            debug!("ddc: GetMonitorBrightness -> min={lo} cur={c} max={hi}");
+            return Some((c - lo, hi - lo, false));
+        }
+        debug!("ddc: monitor does not answer DDC/CI brightness: {}", windows::core::Error::from_win32());
+        None
+    }
+}
+
 pub fn get_brightness(index: Option<usize>) -> Result<Vec<Brightness>> {
     let mut out = Vec::new();
     if index.is_none()
@@ -389,16 +408,10 @@ pub fn get_brightness(index: Option<usize>) -> Result<Vec<Brightness>> {
     }
     for (i, hm) in ddc_targets(index)?.into_iter().enumerate() {
         for pm in &physical(hm).0 {
-            let (mut lo, mut cur, mut hi) = (0u32, 0u32, 0u32);
-            let ok = unsafe { GetMonitorBrightness(pm.hPhysicalMonitor, &mut lo, &mut cur, &mut hi) };
-            debug!(
-                "ddc: GetMonitorBrightness -> ok={ok} min={lo} cur={cur} max={hi}{}",
-                if ok == 0 { format!(" err={}", windows::core::Error::from_win32()) } else { String::new() }
-            );
-            if ok != 0 && hi > lo {
+            if let Some((cur, max, _)) = ddc_brightness(pm.hPhysicalMonitor) {
                 out.push(Brightness {
                     source: format!("monitor {} (DDC/CI) {}", index.unwrap_or(i), from_wide(&{ pm.szPhysicalMonitorDescription })),
-                    percent: (cur - lo) * 100 / (hi - lo),
+                    percent: (cur * 100 + max / 2) / max,
                 });
             }
         }
@@ -412,6 +425,7 @@ pub fn get_brightness(index: Option<usize>) -> Result<Vec<Brightness>> {
 /// `relative`: pct is a delta. Returns number of displays changed.
 pub fn set_brightness(index: Option<usize>, pct: i32, relative: bool) -> Result<usize> {
     let mut n = 0;
+    let mut ignored = Vec::new();
     if index.is_none() {
         let target = if relative { wmi_get_brightness().map(|c| c as i32 + pct) } else { Some(pct) };
         if let Some(t) = target {
@@ -426,26 +440,50 @@ pub fn set_brightness(index: Option<usize>, pct: i32, relative: bool) -> Result<
     }
     for hm in ddc_targets(index)? {
         for pm in &physical(hm).0 {
-            unsafe {
-                let (mut lo, mut cur, mut hi) = (0u32, 0u32, 0u32);
-                if GetMonitorBrightness(pm.hPhysicalMonitor, &mut lo, &mut cur, &mut hi) == 0 || hi <= lo {
-                    debug!("ddc: monitor does not answer DDC/CI brightness: {}", windows::core::Error::from_win32());
-                    continue;
+            let h = pm.hPhysicalMonitor;
+            let Some((cur, max, vcp)) = ddc_brightness(h) else { continue };
+            let cur_pct = ((cur * 100 + max / 2) / max) as i32;
+            let t = if relative { cur_pct + pct } else { pct }.clamp(0, 100) as u32;
+            let raw = (t * max + 50) / 100;
+            if raw == cur {
+                n += 1;
+                continue;
+            }
+            let ok = unsafe { SetVCPFeature(h, 0x10, raw) };
+            debug!("ddc: SetVCPFeature(0x10, {raw}) {cur_pct}% -> {t}% ok={ok}");
+            // verify: some monitors acknowledge and ignore; then try the high-level API once
+            crate::util::sleep_ms(80);
+            let landed = |want: u32| ddc_brightness(h).is_some_and(|(c, m, _)| c * 100 / m.max(1) == want * 100 / max || c == want);
+            if ok != 0 && landed(raw) {
+                n += 1;
+                continue;
+            }
+            if vcp {
+                let (mut lo, mut c, mut hi) = (0u32, 0u32, 0u32);
+                unsafe {
+                    if GetMonitorBrightness(h, &mut lo, &mut c, &mut hi) != 0 && hi > lo {
+                        let r = lo + t * (hi - lo) / 100;
+                        let ok2 = SetMonitorBrightness(h, r);
+                        debug!("ddc: SetMonitorBrightness({r}) ok={ok2}");
+                        crate::util::sleep_ms(80);
+                    }
                 }
-                let cur_pct = ((cur - lo) * 100 / (hi - lo)) as i32;
-                let t = if relative { cur_pct + pct } else { pct }.clamp(0, 100) as u32;
-                let raw = lo + t * (hi - lo) / 100;
-                let ok = SetMonitorBrightness(pm.hPhysicalMonitor, raw);
-                debug!("ddc: SetMonitorBrightness {cur_pct}% -> {t}% (raw {raw}) ok={ok}");
-                if ok != 0 {
-                    n += 1;
-                } else {
-                    warn!("ddc: SetMonitorBrightness failed: {}", windows::core::Error::from_win32());
-                }
+            }
+            if landed(raw) {
+                n += 1;
+            } else {
+                ignored.push(from_wide(&{ pm.szPhysicalMonitorDescription }));
             }
         }
     }
     if n == 0 {
+        if !ignored.is_empty() {
+            bail!(
+                "{} accepted the brightness command but didn't change — its brightness is probably locked by the \
+                 current picture mode (HDR, dynamic contrast, eco / auto brightness); change that in the monitor's menu",
+                ignored.join(", ")
+            );
+        }
         bail!("no brightness-controllable display found");
     }
     Ok(n)

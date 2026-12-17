@@ -217,6 +217,10 @@ fn key_code(name: &str) -> Option<(u16, bool)> {
             }
             let mut cs = name.chars();
             let (Some(c), None) = (cs.next(), cs.next()) else { return None };
+            // a letter in a combo (ctrl+z) means that letter on the user's layout
+            if let Some(k) = super::xkb::map().and_then(|m| m.get(&c.to_ascii_lowercase()).or_else(|| m.get(&c))).filter(|k| !k.altgr) {
+                return Some((k.code, k.shift || c.is_ascii_uppercase()));
+            }
             return char_code(c);
         }
     };
@@ -339,26 +343,54 @@ pub fn type_text(text: &str, delay_ms: u64) -> Result<()> {
         }
         return Ok(());
     }
-    if let Some(c) = text.chars().find(|c| char_code(*c).is_none() && *c != '\r') {
-        bail!("can't type '{c}' with the virtual keyboard (only ASCII) — install wtype for any text");
+    // X11: xdotool types through the active layout, any Unicode
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() && sys::have("xdotool") {
+        let d = delay_ms.max(1).to_string();
+        let o = std::process::Command::new("xdotool").args(["type", "--delay", &d, "--", text]).output().context("run xdotool")?;
+        if !o.status.success() {
+            bail!("xdotool failed: {}", String::from_utf8_lossy(&o.stderr).trim());
+        }
+        return Ok(());
     }
-    type_keys(text, delay_ms)
+    type_keys(text, delay_ms).map_err(|e| anyhow::anyhow!("{e:#} — install wtype (Wayland) for any text"))
 }
 
-/// Type ASCII text with the kernel virtual keyboard (reaches everything, lock screens included).
+const ALTGR: u16 = 100;
+
+/// The key for a character on the desktop's layout (US table when the layout is US / unknown).
+fn char_key(c: char) -> Option<super::xkb::Key> {
+    match c {
+        '\n' => return Some(super::xkb::Key { code: 28, shift: false, altgr: false }),
+        '\t' => return Some(super::xkb::Key { code: 15, shift: false, altgr: false }),
+        _ => {}
+    }
+    if let Some(m) = super::xkb::map() {
+        return m.get(&c).copied();
+    }
+    char_code(c).map(|(code, shift)| super::xkb::Key { code, shift, altgr: false })
+}
+
+/// Type text with the kernel virtual keyboard (reaches everything, lock screens included), using
+/// the desktop's keyboard layout.
 pub fn type_keys(text: &str, delay_ms: u64) -> Result<()> {
-    if text.chars().any(|c| char_code(c).is_none() && c != '\r') {
-        bail!("the virtual keyboard can only type ASCII characters");
+    if let Some(c) = text.chars().find(|c| char_key(*c).is_none() && *c != '\r') {
+        bail!("the virtual keyboard can't type '{c}' on this keyboard layout");
     }
     let mut dev = Device::new()?;
     for c in text.chars().filter(|c| *c != '\r') {
-        let (k, shift) = char_code(c).unwrap();
-        if shift {
+        let k = char_key(c).unwrap();
+        if k.shift {
             dev.key(SHIFT, true)?;
         }
-        dev.key(k, true)?;
-        dev.key(k, false)?;
-        if shift {
+        if k.altgr {
+            dev.key(ALTGR, true)?;
+        }
+        dev.key(k.code, true)?;
+        dev.key(k.code, false)?;
+        if k.altgr {
+            dev.key(ALTGR, false)?;
+        }
+        if k.shift {
             dev.key(SHIFT, false)?;
         }
         crate::util::sleep_ms(delay_ms);

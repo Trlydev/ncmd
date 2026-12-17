@@ -148,6 +148,7 @@ pub fn get_brightness(index: Option<usize>) -> Result<Vec<Brightness>> {
 /// Returns how many displays were changed.
 pub fn set_brightness(index: Option<usize>, pct: i32, relative: bool) -> Result<usize> {
     let mut n = 0;
+    let mut errs: Vec<String> = Vec::new();
     if index.is_none() {
         for (name, cur, max) in backlights() {
             let now = (cur * 100 / max.max(1)) as i32;
@@ -168,14 +169,26 @@ pub fn set_brightness(index: Option<usize>, pct: i32, relative: bool) -> Result<
             let (cur, max) = get_vcp(&mut f, 0x10)?;
             let now = cur as i32 * 100 / max.max(1) as i32;
             let t = if relative { now + pct } else { pct }.clamp(0, 100);
-            set_vcp(&mut f, 0x10, (t as u32 * max as u32 / 100) as u16)
+            let raw = (t as u32 * max as u32 / 100) as u16;
+            set_vcp(&mut f, 0x10, raw)?;
+            // some monitors acknowledge and ignore it (brightness locked by a picture mode)
+            if raw != cur && get_vcp(&mut f, 0x10).is_ok_and(|(c, _)| c == cur) {
+                bail!("accepted the brightness command but didn't change — probably locked by the picture mode (HDR, dynamic contrast, eco)");
+            }
+            Ok(())
         });
         match r {
             Ok(()) => n += 1,
-            Err(e) => debug!("ddc: {}: {e:#}", d.connector),
+            Err(e) => {
+                debug!("ddc: {}: {e:#}", d.connector);
+                errs.push(format!("{}: {e:#}", d.connector));
+            }
         }
     }
     if n == 0 {
+        if let Some(e) = errs.iter().find(|e| e.contains("didn't change")) {
+            bail!("{e}");
+        }
         bail!("no brightness-controllable display found{}", i2c_hint());
     }
     Ok(n)

@@ -202,7 +202,8 @@ fn run_on(stream: TcpStream, h: &Host, args: Vec<String>, stdin: Option<String>,
 /// is typing (hidden), or read as one line when piped. Sent on as the command's stdin, so it is
 /// never part of the command line or a log.
 pub fn secret_for(args: &[String], whose: &str) -> Result<Option<String>> {
-    if args.first().map(String::as_str) != Some("unlock") {
+    // the command word, after global flags (`-v unlock`)
+    if args.iter().find(|a| !a.starts_with('-')).map(String::as_str) != Some("unlock") {
         return Ok(None);
     }
     let pw = if std::io::stdin().is_terminal() {
