@@ -1,6 +1,6 @@
 [package]
 name = "ncmd-client"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 description = "ncmd LAN client (discover / login / run on a PC) and self-update, shared by Windows and Linux"
 license = "MIT"
