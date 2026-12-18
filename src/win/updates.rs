@@ -123,10 +123,10 @@ fn ncmd_self() -> Option<Item> {
 
 pub fn gather(scope: Scope) -> Result<(Vec<Item>, Vec<String>)> {
     let mut notes = Vec::new();
-    let mut items = windows_update(scope)?;
-    if scope == Scope::Drivers {
-        notes.push("drivers from Windows Update; AMD / NVIDIA / Intel often have newer ones in their own apps".into());
-    } else {
+    // the makers' newest GPU / chipset drivers first, then Windows Update
+    let mut items = super::vendor::gather(&mut notes);
+    items.extend(windows_update(scope)?);
+    if scope == Scope::All {
         items.extend(winget());
         items.extend(scoop());
         items.extend(ncmd_self());
@@ -194,6 +194,12 @@ fn windows_update_install(ids: &[&str]) -> Result<String> {
 pub fn install(items: &[Item]) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let of = |src: &str| items.iter().filter(|i| i.source == src).map(|i| i.id.as_str()).collect::<Vec<_>>();
+    for i in items.iter().filter(|i| super::vendor::installer_spec(&i.source).is_some()) {
+        match super::vendor::install(i) {
+            Ok(m) => out.push(format!("✓ {}: {m}", i.name)),
+            Err(e) => out.push(format!("✗ {}: {e:#}", i.name)),
+        }
+    }
     let wu = of("windows-update");
     if !wu.is_empty() {
         match windows_update_install(&wu) {

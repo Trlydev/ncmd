@@ -101,6 +101,29 @@ pub fn install_updates(ids: Vec<String>) -> Result<String> {
     }
 }
 
+/// A GPU / chipset maker's installer through the service (SYSTEM); it re-checks the signature.
+pub fn install_driver(file: &Path, source: &str) -> Result<String> {
+    let mut p = connect()?;
+    let mut line = serde_json::to_vec(&Req { op: "driver".into(), args: vec![file.display().to_string(), source.to_string()], ..Default::default() })?;
+    line.push(b'\n');
+    p.write_all(&line)?;
+    let (mut out, mut err) = (String::new(), String::new());
+    loop {
+        let (k, d) = crate::common::agentio::read_frame(&mut p).context("the service closed the connection")?;
+        match k {
+            1 => out.push_str(&String::from_utf8_lossy(&d)),
+            2 => err.push_str(&String::from_utf8_lossy(&d)),
+            3 if d.len() == 4 => {
+                if i32::from_le_bytes([d[0], d[1], d[2], d[3]]) == 0 {
+                    return Ok(out.trim().to_string());
+                }
+                bail!("{}", err.trim().trim_start_matches("ncmd: "));
+            }
+            _ => bail!("bad answer from the service"),
+        }
+    }
+}
+
 pub fn admin(args: Vec<String>) -> Result<i32> {
     let stdin = if args.iter().any(|a| a == "-") && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         let mut s = String::new();
@@ -442,6 +465,21 @@ fn handle(conn: File) -> Result<()> {
             let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
             crate::win::updates::install_ids_here(&req.args)
         }
+        // a maker-signed driver installer: copied where only admins can write, signature checked
+        // there (so it can't be swapped afterwards), then run as SYSTEM
+        "driver" => (|| -> Result<String> {
+            let (Some(src), Some(source)) = (req.args.first(), req.args.get(1)) else { bail!("bad driver request") };
+            crate::win::vendor::installer_spec(source).context("unknown driver source")?;
+            let dir = service_dir().join("drivers");
+            std::fs::create_dir_all(&dir)?;
+            let name = Path::new(src).file_name().context("bad file")?;
+            let copy = dir.join(name);
+            std::fs::copy(src, &copy).with_context(|| format!("copy {src}"))?;
+            info!("service: driver install {} ({source}) for {caller}", copy.display());
+            let r = crate::win::vendor::run_installer(&copy, source);
+            let _ = std::fs::remove_file(&copy);
+            r
+        })(),
         "ping" => Ok("ok".into()),
         other => Err(anyhow::anyhow!("unknown request '{other}'")),
     };

@@ -715,6 +715,38 @@ fn curl_text(url: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
+const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
+
+/// A web page / text file as a browser asks for it (vendor sites refuse other clients).
+pub fn web_text(url: &str, referer: Option<&str>) -> Result<String> {
+    let mut c = std::process::Command::new(curl());
+    c.args(["-fsSL", "--max-time", "60", "-A", BROWSER_UA]);
+    if let Some(r) = referer {
+        c.args(["-e", r]);
+    }
+    let o = c.arg(url).output().with_context(|| format!("can't run {}", curl()))?;
+    if !o.status.success() {
+        bail!("couldn't fetch {url}: {}", String::from_utf8_lossy(&o.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// Download a (big) file with a progress bar on the terminal.
+pub fn web_download(url: &str, referer: Option<&str>, to: &Path) -> Result<()> {
+    let mut c = std::process::Command::new(curl());
+    c.args(["-fL", "--retry", "3", "-A", BROWSER_UA]);
+    c.arg(if std::io::stderr().is_terminal() { "-#" } else { "-sS" });
+    if let Some(r) = referer {
+        c.args(["-e", r]);
+    }
+    let st = c.arg("-o").arg(to).arg(url).status().with_context(|| format!("can't run {}", curl()))?;
+    if !st.success() {
+        let _ = std::fs::remove_file(to);
+        bail!("download of {url} failed");
+    }
+    Ok(())
+}
+
 fn curl_file(url: &str, to: &Path) -> Result<()> {
     let st = std::process::Command::new(curl())
         .args(["-fsSL", "--max-time", "300", "-A", "ncmd-updater", "-o"])

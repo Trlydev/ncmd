@@ -155,13 +155,17 @@ ncmd update all             # everything
 
 | | `update drivers` | `update all` |
 |---|---|---|
-| Windows | Windows Update's driver and firmware updates (all vendors: NVIDIA, AMD, Intel, chipset, network, audio … as published there) | all of Windows Update + winget and Scoop apps + ncmd |
+| Windows | the makers' newest GPU / chipset drivers (NVIDIA Game Ready, AMD Software, AMD chipset) + Windows Update's driver and firmware updates (Intel, network, audio, storage, BIOS …) | all of that + the rest of Windows Update + winget and Scoop apps + ncmd |
 | Linux | kernel, firmware, CPU microcode, Mesa / Vulkan / NVIDIA / Xorg, device firmware (fwupd) | all system packages (pacman, apt, dnf, zypper) + Flatpak + firmware + ncmd |
 
 * Windows installs updates only from a local admin terminal or as SYSTEM: with the ncmd service
   (`ncmd agent service on`) it works from a normal terminal, over SSH and from other PCs.
-* Windows Update's GPU / chipset drivers are often older than the vendor's newest (NVIDIA App, AMD
-  Software, Intel DSA); those tools can't be driven silently, so ncmd doesn't.
+* NVIDIA: the newest Game Ready driver for your card from NVIDIA's driver lookup; AMD: the newest
+  AMD Software (Adrenalin) for Radeon GPUs and iGPUs, and AMD's chipset package on AMD boards. The
+  installers are downloaded from nvidia.com / amd.com, must carry the maker's valid signature, and
+  install silently (a time limit stops one that waits for input).
+* Intel's site refuses scripted downloads and its packages can't install silently, so Intel graphics
+  / chipset drivers come from Windows Update (newer ones: Intel Driver & Support Assistant).
 * Arch: a partial upgrade can break the system, so picking any pacman update upgrades all packages
   (`checkupdates` from pacman-contrib lists them safely). Package managers ask for the sudo password
   in your terminal.

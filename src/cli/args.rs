@@ -1185,7 +1185,7 @@ pub enum LogCmd {
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum UpdateWhat {
-    /// Drivers, firmware and the kernel / graphics stack (Linux); driver & firmware updates (Windows)
+    /// Drivers and firmware: GPU (NVIDIA / AMD from the makers), chipset, kernel, Windows Update drivers
     #[value(alias = "driver", alias = "dri")]
     Drivers,
     /// Everything: system packages / Windows Update, apps, firmware, ncmd
