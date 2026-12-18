@@ -17,10 +17,11 @@ jobs:
           rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-gnu --target x86_64-pc-windows-gnu --target aarch64-unknown-linux-gnu
       - name: Test (Linux)
         run: cargo test --release --locked --workspace --target x86_64-unknown-linux-gnu
-      - name: Build (Windows x64, Linux arm64)
+      - name: Build (Linux x64 / arm64, Windows x64)
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: |
+          cargo build --release --locked --target x86_64-unknown-linux-gnu
           cargo build --release --locked --target x86_64-pc-windows-gnu
           cargo build --release --locked --target aarch64-unknown-linux-gnu
       - name: Linux arm64 starts
