@@ -29,6 +29,10 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
+/// The wire protocol. COMPATIBILITY RULE: ncmd/2 is frozen — new releases may only ADD optional
+/// fields (`#[serde(default)]`) and new frame kinds an older peer never receives unless it asked;
+/// never rename, remove or reinterpret anything. CI checks every build against the previous
+/// release in both directions, so an update can't cut off the PCs you control.
 pub const PROTO: &str = "ncmd/2";
 pub const TCP_PORT: u16 = 47800;
 pub const UDP_PORT: u16 = 47801;
@@ -388,7 +392,17 @@ pub fn client_hello<R: Read>(r: R) -> Result<(BufReader<R>, Hello)> {
         && let Some(p) = v["proto"].as_str()
         && p != PROTO
     {
-        bail!("that PC runs an ncmd with a different protocol ({p}, this one: {PROTO}) — update ncmd on both");
+        let name = v["name"].as_str().unwrap_or("that PC");
+        let ver = v["version"].as_str().unwrap_or("?");
+        let older = p < PROTO;
+        bail!(
+            "{name} runs ncmd {ver} (protocol {p}); this ncmd speaks {PROTO}. {}",
+            if older {
+                format!("Update ncmd on {name} once, on that PC or over SSH (`ncmd update`); from then on releases stay compatible")
+            } else {
+                "Update this ncmd: `ncmd update`".to_string()
+            }
+        );
     }
     let h: Hello = serde_json::from_str(&line).context("not an ncmd agent")?;
     Ok((r, h))

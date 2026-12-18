@@ -31,6 +31,9 @@ pub struct Host {
     /// Network card address, learned when connecting (for `ncmd wake`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac: Option<String>,
+    /// Its ncmd version, as of the last connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -173,6 +176,7 @@ fn handshake_hint(e: anyhow::Error) -> anyhow::Error {
 /// One request: stream output to our stdout/stderr, return the exit code.
 fn run_on(stream: TcpStream, h: &Host, args: Vec<String>, stdin: Option<String>, quiet: bool) -> Result<i32> {
     let (r, hello) = proto::client_hello(stream.try_clone()?).map_err(handshake_hint)?;
+    note_version(&h.id, &hello.version);
     if hello.id != h.id {
         bail!("a different PC ('{}') answered at {} — run `ncmd discover`", hello.name, h.addr);
     }
@@ -205,9 +209,21 @@ fn run_on(stream: TcpStream, h: &Host, args: Vec<String>, stdin: Option<String>,
 }
 
 /// Log in to `target` (or the default PC) and send `req`: the encrypted channel, ready to use.
+/// Remember the version a PC reported.
+fn note_version(id: &str, version: &str) {
+    let mut hs = load();
+    if let Some(h) = hs.hosts.iter_mut().find(|h| h.id == id)
+        && h.version.as_deref() != Some(version)
+    {
+        h.version = Some(version.to_string());
+        let _ = save(&hs);
+    }
+}
+
 pub fn session(target: Option<&str>, req: &proto::Request) -> Result<(Host, proto::Receiver<TcpStream>, proto::Sender<TcpStream>)> {
     let (h, stream) = open(target)?;
     let (r, hello) = proto::client_hello(stream.try_clone()?).map_err(handshake_hint)?;
+    note_version(&h.id, &hello.version);
     if hello.id != h.id {
         bail!("a different PC ('{}') answered at {} — run `ncmd discover`", hello.name, h.addr);
     }
@@ -610,7 +626,7 @@ pub fn cmd_login(target: &str, cred: Cred) -> Result<i32> {
         }
     };
     let mac = addr.parse::<IpAddr>().ok().and_then(wake::mac_of);
-    let host = Host { id: hello.id.clone(), name: hello.name.clone(), addr, port, auth: auth.into(), secret: proto::to_hex(&secret), mac };
+    let host = Host { id: hello.id.clone(), name: hello.name.clone(), addr, port, auth: auth.into(), secret: proto::to_hex(&secret), mac, version: Some(hello.version.clone()) };
     // prove it works before saving
     let code = run_on(connect(&host.addr, host.port)?, &host, vec!["--version".into()], None, true).map_err(|e| {
         if e.to_string().contains("rejected the login") {
@@ -640,13 +656,14 @@ pub struct HostInfo {
     pub addr: String,
     pub auth: String,
     pub default: bool,
+    pub version: Option<String>,
 }
 
 pub fn host_list() -> Vec<HostInfo> {
     let hs = load();
     hs.hosts
         .iter()
-        .map(|h| HostInfo { name: h.name.clone(), addr: h.addr.clone(), auth: h.auth.clone(), default: hs.default.as_deref() == Some(h.id.as_str()) })
+        .map(|h| HostInfo { name: h.name.clone(), addr: h.addr.clone(), auth: h.auth.clone(), default: hs.default.as_deref() == Some(h.id.as_str()), version: h.version.clone() })
         .collect()
 }
 
@@ -656,10 +673,69 @@ pub fn cmd_hosts() -> Result<i32> {
         println!("Not logged in to any PC. `ncmd discover`, then `ncmd login <pc>`.");
         return Ok(0);
     }
+    let me = env!("CARGO_PKG_VERSION");
     for h in l {
-        println!("{} {:<20} {:<16} by {}", if h.default { "*" } else { " " }, h.name, h.addr, h.auth);
+        let v = h.version.as_deref().unwrap_or("?");
+        let behind = h.version.as_deref().is_some_and(|v| newer(me, v));
+        println!("{} {:<20} {:<16} by {:<9} ncmd {v}{}", if h.default { "*" } else { " " }, h.name, h.addr, h.auth, if behind { "  (older — `ncmd @all update` or `ncmd update --everywhere`)" } else { "" });
     }
     Ok(0)
+}
+
+/// Each saved PC's current version (asked fresh; None = didn't answer). Unauthenticated: only
+/// the hello every ncmd sends.
+pub fn pc_versions() -> Vec<(String, Option<String>)> {
+    let hosts = load().hosts;
+    let handles: Vec<_> = hosts
+        .into_iter()
+        .map(|h| {
+            std::thread::spawn(move || {
+                let v = (|| -> Option<String> {
+                    let addr: SocketAddr = (h.addr.parse::<IpAddr>().ok()?, h.port).into();
+                    let s = TcpStream::connect_timeout(&addr, Duration::from_millis(1500)).ok()?;
+                    s.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+                    let line = {
+                        let mut r = std::io::BufReader::new(s);
+                        let mut l = String::new();
+                        std::io::BufRead::read_line(&mut r, &mut l).ok()?;
+                        l
+                    };
+                    serde_json::from_str::<serde_json::Value>(&line).ok()?["version"].as_str().map(str::to_string)
+                })();
+                if let Some(v) = &v {
+                    note_version(&h.id, v);
+                }
+                (h.name, v)
+            })
+        })
+        .collect();
+    handles.into_iter().filter_map(|t| t.join().ok()).collect()
+}
+
+/// `ncmd update --everywhere`: every PC you're logged in to first (so this one never loses them),
+/// then the caller updates itself. Returns lines to print.
+pub fn update_pcs() -> Vec<String> {
+    let mut out = Vec::new();
+    for h in load().hosts {
+        match collect(&h.id, vec!["update".into()], None) {
+            Ok((0, o, _)) => out.push(format!("✓ {}: {}", h.name, String::from_utf8_lossy(&o).lines().last().unwrap_or("done").trim())),
+            Ok((_, o, e)) => {
+                let msg = String::from_utf8_lossy(&e).trim().trim_start_matches("ncmd: ").to_string();
+                out.push(format!("✗ {}: {}", h.name, if msg.is_empty() { String::from_utf8_lossy(&o).trim().to_string() } else { msg }));
+            }
+            // its agent restarted on the new version before answering: ask its version again
+            Err(e) if format!("{e:#}").contains("closed") => {
+                std::thread::sleep(Duration::from_secs(4));
+                let v = pc_versions().into_iter().find(|(n, _)| *n == h.name).and_then(|x| x.1);
+                out.push(match v {
+                    Some(v) => format!("✓ {}: now ncmd {v}", h.name),
+                    None => format!("? {}: the connection dropped during the update and it doesn't answer yet", h.name),
+                });
+            }
+            Err(e) => out.push(format!("✗ {}: {e:#}", h.name)),
+        }
+    }
+    out
 }
 
 pub fn cmd_default(t: &str) -> Result<i32> {

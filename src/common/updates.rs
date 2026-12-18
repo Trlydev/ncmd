@@ -150,3 +150,68 @@ mod tests {
         assert_eq!(parse_selection("1 1", 5).unwrap(), vec![0]);
     }
 }
+
+/// Set when this run replaced ncmd's own binary (then the agent / service follow).
+pub static SELF_UPDATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn self_updated() -> bool {
+    SELF_UPDATED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Restart the agent on the new version. Inside the agent's own child (a command from another PC
+/// or SSH), the restart would cut the connection that is reporting the result: do it a moment
+/// later, from a detached process.
+pub fn restart_agent_after_update() {
+    if !self_updated() {
+        return;
+    }
+    if crate::common::agentio::relayed() {
+        let Ok(exe) = std::env::current_exe() else { return };
+        let mut c = std::process::Command::new(&exe);
+        c.args(["agent", "restart", "--delay", "3"]).env_remove(crate::common::agentio::RELAYED_ENV);
+        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        #[cfg(unix)]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            c.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x0800_0000 | 0x0000_0008); // no window, detached
+        }
+        let _ = c.spawn();
+        println!("the agent restarts on the new version in a moment");
+    } else {
+        #[cfg(unix)]
+        if crate::agent::running().is_some() {
+            crate::agent::restart_from(&crate::agent::agent_exe());
+        }
+    }
+}
+
+/// `ncmd update` (ncmd itself), shared by both OSes: with --everywhere the other PCs go first;
+/// afterwards, say which PCs still run an older ncmd.
+pub fn update_self(check: bool, everywhere: bool, me: impl FnOnce() -> Result<i32>) -> Result<i32> {
+    if everywhere && !check {
+        println!("updating your other PCs first…");
+        for l in ncmd_client::update_pcs() {
+            println!("  {l}");
+        }
+    }
+    let r = me()?;
+    if !everywhere {
+        let newest = ncmd_client::latest(ncmd_client::release_asset()).map(|r| r.version).unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string());
+        let behind: Vec<String> = ncmd_client::pc_versions()
+            .into_iter()
+            .filter_map(|(n, v)| v.filter(|v| ncmd_client::newer(&newest, v)).map(|v| format!("{n} ({v})")))
+            .collect();
+        if !behind.is_empty() {
+            println!("older ncmd on: {} — `ncmd @all update` (or next time `ncmd update --everywhere`)", behind.join(", "));
+        }
+    }
+    Ok(r)
+}

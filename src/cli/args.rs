@@ -189,6 +189,10 @@ pub enum Cmd {
         /// Pick without asking: --select "1 3-5"
         #[arg(long, conflicts_with = "yes")]
         select: Option<String>,
+        /// ncmd itself on every PC you're logged in to first, then on this one (so updating
+        /// never cuts you off from them)
+        #[arg(long, conflicts_with = "what")]
+        everywhere: bool,
     },
     /// Let other PCs' ncmd (Linux or Windows) control this PC over the LAN (password or shared key)
     #[command(subcommand)]
@@ -466,6 +470,12 @@ pub enum AgentCmd {
     Stop,
     /// Start the agent now (it normally starts at logon)
     Start,
+    /// Restart the agent (e.g. on a new version)
+    Restart {
+        /// Wait this many seconds first
+        #[arg(long, default_value_t = 0)]
+        delay: u64,
+    },
     /// Windows: the ncmd service (SYSTEM) for `ncmd unlock` and `ncmd admin`: on / off; nothing = show.
     /// Needs an elevated terminal.
     Service {

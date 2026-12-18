@@ -44,6 +44,11 @@ jobs:
           cargo build --release --locked --target aarch64-unknown-linux-gnu
       - name: Test (protocol)
         run: cargo test --release --locked -p ncmd-proto -p ncmd-client --target x86_64-unknown-linux-gnu
+      - name: Still talks to the previous release (both ways)
+        run: |
+          NEW=target/x86_64-unknown-linux-gnu/release/ncmd
+          curl -fsSL -o last https://github.com/${{ github.repository }}/releases/latest/download/ncmd-linux-x86_64 && chmod +x last
+          bash vm/compat.sh $NEW ./last && bash vm/compat.sh ./last $NEW
       - uses: actions/download-artifact@v4
         with:
           name: ncmd-arm64

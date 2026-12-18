@@ -712,13 +712,12 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
             let scope = if w == UpdateWhat::Drivers { u::Scope::Drivers } else { u::Scope::All };
             return u::run(scope, &u::Options { check, yes, select, json }, updates::gather, updates::install);
         }
-        Cmd::Update { what: None, check, force, .. } => {
-            let r = setup::update(check, force)?;
-            // the agent picks up the new version
-            if !check && agent::running().is_some() {
-                agent::restart_from(&agent::agent_exe());
-            }
-            return Ok(r);
+        Cmd::Update { what: None, check, force, everywhere, .. } => {
+            return crate::common::updates::update_self(check, everywhere, || {
+                let r = setup::update(check, force)?;
+                crate::common::updates::restart_agent_after_update();
+                Ok(r)
+            });
         }
         Cmd::Uninstall { purge, agent_only } => return setup::uninstall(purge, agent_only),
         Cmd::Remote(r) => match r {
@@ -765,6 +764,14 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
                 }
             }
             AgentCmd::Stop => agent::stop()?,
+            AgentCmd::Restart { delay } => {
+                crate::util::sleep_ms(delay * 1000);
+                if !agent::restart_from(&agent::agent_exe()) {
+                    println!("{}", agent::start()?);
+                } else {
+                    println!("agent restarted");
+                }
+            }
             AgentCmd::Service { .. } | AgentCmd::ServiceRun | AgentCmd::UnlockHelper => {
                 bail!("Linux doesn't need the ncmd service: `ncmd unlock` works without it (for admin rights use sudo)")
             }

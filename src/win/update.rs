@@ -77,7 +77,13 @@ pub fn run(check: bool, force: bool) -> Result<i32> {
         Some(inst) => {
             let system = !inst.starts_with(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
             if system && !crate::util::is_elevated() {
-                bail!("ncmd is installed for all users ({}) — run `ncmd update` from an elevated terminal", inst.display());
+                // from another PC / a normal terminal: the ncmd service can do it, if allowed
+                if crate::agent::service::allow_admin() {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    let code = crate::agent::service::admin(vec!["update".into()])?;
+                    return Ok(code);
+                }
+                bail!("ncmd is installed for all users ({}) — run `ncmd update` from an elevated terminal (or set up `ncmd agent service on --allow-admin` once, then updates work from anywhere)", inst.display());
             }
             let st = std::process::Command::new(&new)
                 .args(["install", if system { "--system" } else { "--user" }])
@@ -105,9 +111,11 @@ pub fn run(check: bool, force: bool) -> Result<i32> {
     let _ = std::fs::remove_dir_all(&dir);
     result?;
     println!("updated {current} -> {}", r.version);
-    // a loose copy: the agent (if it runs) picks up the new version too
-    if crate::install::installed_exe().is_none() && crate::agent::restart_from(&me) {
-        println!("agent restarted with the new version");
+    crate::common::updates::SELF_UPDATED.store(true, std::sync::atomic::Ordering::Relaxed);
+    // a loose copy: the agent (if it runs) picks up the new version too; an installed copy's
+    // installer restarts it itself
+    if crate::install::installed_exe().is_none() {
+        crate::common::updates::restart_agent_after_update();
     }
     Ok(0)
 }

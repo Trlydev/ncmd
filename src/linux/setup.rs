@@ -135,6 +135,7 @@ pub fn update(check: bool, force: bool) -> Result<i32> {
     let _ = std::fs::remove_dir_all(&tmpdir);
     r2.with_context(|| format!("replace {}", me.display()))?;
     println!("updated {current} -> {} ({}, checksum verified)", r.version, dir.join(me.file_name().unwrap()).display());
+    crate::common::updates::SELF_UPDATED.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(0)
 }
 

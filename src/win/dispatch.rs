@@ -146,12 +146,14 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
             let scope = if w == UpdateWhat::Drivers { u::Scope::Drivers } else { u::Scope::All };
             return u::run(scope, &u::Options { check, yes, select, json }, crate::win::updates::gather, crate::win::updates::install);
         }
-        Cmd::Update { what: None, check, force, .. } => {
-            let r = update::run(check, force)?;
-            if !check {
-                agent::service::refresh();
-            }
-            return Ok(r);
+        Cmd::Update { what: None, check, force, everywhere, .. } => {
+            return crate::common::updates::update_self(check, everywhere, || {
+                let r = update::run(check, force)?;
+                if crate::common::updates::self_updated() {
+                    agent::service::refresh();
+                }
+                Ok(r)
+            });
         }
         Cmd::Root { target } => return ncmd_client::root(target.as_deref()),
         Cmd::Send { mut items, overwrite } => {
@@ -206,6 +208,15 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
                 );
             }
             AgentCmd::Stop => agent::stop()?,
+            AgentCmd::Restart { delay } => {
+                util::sleep_ms(delay * 1000);
+                let exe = install::stable_path(&install::installed_exe().unwrap_or(std::env::current_exe()?));
+                if agent::restart_from(&exe) {
+                    println!("agent restarted");
+                } else {
+                    bail!("no agent running — `ncmd agent start`");
+                }
+            }
             AgentCmd::Service { state: None, .. } => println!("{}", agent::service::status()),
             AgentCmd::Service { state: Some(st), allow_admin } => {
                 if st == util::OnOff::On {

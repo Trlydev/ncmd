@@ -153,6 +153,12 @@ ncmd update all             # everything
 (`--yes` takes everything, `--select "1 3"` picks without asking, `--check` only lists, `--json`).
 `ncmd @all update all --yes` updates every PC you're logged in to.
 
+**Updating never cuts you off.** Every release talks to the previous ones (CI checks this build
+against the last release in both directions, and ARM64 against x86-64, before anything ships).
+`ncmd update --everywhere` updates the PCs you control first, then this one; plain `ncmd update`
+lists PCs still on an older ncmd, and `ncmd hosts` shows each PC's version. If a PC ever does run
+an incompatible ncmd, the error names it and its version and says which side to update.
+
 | | `update drivers` | `update all` |
 |---|---|---|
 | Windows | the makers' newest GPU / chipset drivers (NVIDIA Game Ready, AMD Software, AMD chipset) + Windows Update's driver and firmware updates (Intel, network, audio, storage, BIOS …) | all of that + the rest of Windows Update + winget and Scoop apps + ncmd |
