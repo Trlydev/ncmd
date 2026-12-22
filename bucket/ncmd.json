@@ -1,16 +1,16 @@
 {
-    "version": "1.0.2",
+    "version": "1.0.2-hf",
     "description": "Control Windows from the command line, a modern NirCmd: volume, windows, keyboard and mouse, clipboard, screenshots, power. Works over SSH.",
     "homepage": "https://github.com/Trlydev/ncmd",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/Trlydev/ncmd/releases/download/v1.0.2/ncmd.exe",
-            "hash": "e4a23d2f965152323266823f8da18073ac7757ba999fa3ed3f7dba83a78b7b5e"
+            "url": "https://github.com/Trlydev/ncmd/releases/download/v1.0.2-hf/ncmd.exe",
+            "hash": "67db7a55714d5a62dcd29457f4aeb4fcff9a0b242d5ff20bba8fffa69879c65d"
         },
         "arm64": {
-            "url": "https://github.com/Trlydev/ncmd/releases/download/v1.0.2/ncmd-arm64.exe#/ncmd.exe",
-            "hash": "3c1bb3a17caef56ec2c5ee22c73b2107af1eb272890f980069a4efb971f76bd4"
+            "url": "https://github.com/Trlydev/ncmd/releases/download/v1.0.2-hf/ncmd-arm64.exe#/ncmd.exe",
+            "hash": "bba9ee4b38d84ad091ff63bc6c5fda716894931909f5079889c178473e64ee8e"
         }
     },
     "bin": "ncmd.exe",
