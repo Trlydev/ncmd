@@ -235,20 +235,72 @@ pub fn installer_spec(source: &str) -> Option<(&'static str, &'static [&'static 
 
 /// Valid Authenticode signature whose signer contains `who`.
 pub fn signed_by(file: &Path, who: &str) -> Result<()> {
-    let ps = format!("$s = Get-AuthenticodeSignature -LiteralPath '{}'; '{{0}}|{{1}}' -f $s.Status, $s.SignerCertificate.Subject", file.display().to_string().replace('\'', "''"));
+    let path = file.display().to_string().replace('\'', "''");
+
+    let ps = format!(
+        r#"
+        $ErrorActionPreference = 'Stop'
+        try {{
+            $s = Get-AuthenticodeSignature -LiteralPath '{path}'
+            $subject = if ($null -ne $s.SignerCertificate) {{
+                $s.SignerCertificate.Subject
+            }} else {{
+                ''
+            }}
+            [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+            [Console]::Out.WriteLine(('NCMD_SIG|{{0}}|{{1}}' -f $s.Status, $subject))
+        }}
+        catch {{
+            [Console]::Error.WriteLine($_.Exception.Message)
+            exit 2
+        }}
+        "#
+    );
+
     let mut c = std::process::Command::new("powershell.exe");
+
+    #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000);
     }
-    let o = c.args(["-NoProfile", "-NonInteractive", "-Command", &ps]).output().context("check the signature")?;
-    let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
-    let (status, subject) = out.split_once('|').unwrap_or((&out, ""));
-    if status != "Valid" || !subject.contains(who) {
-        bail!("{} isn't validly signed by {who} ({status}: {subject}) — not running it", file.display());
+
+    let o = c
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &ps])
+        .output()
+        .context("check the signature")?;
+
+    let stdout = String::from_utf8_lossy(&o.stdout);
+
+    if !o.status.success() {
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        bail!(
+            "Authenticode verification failed (exit {}): {}",
+            o.status,
+            stderr.trim()
+        );
     }
+
+    let result = stdout
+        .lines()
+        .find(|line| line.starts_with("NCMD_SIG|"))
+        .context("PowerShell returned no signature verification result")?;
+
+    let mut fields = result.splitn(3, '|');
+    let _ = fields.next();
+    let status = fields.next().unwrap_or("");
+    let subject = fields.next().unwrap_or("");
+
+    if status != "Valid" || !subject.contains(who) {
+        bail!(
+            "{} isn't validly signed by {who} ({status}: {subject}) — not running it",
+            file.display()
+        );
+    }
+
     Ok(())
 }
+
 
 /// Run a verified installer; returns a summary.
 pub fn run_installer(file: &Path, source: &str) -> Result<String> {
