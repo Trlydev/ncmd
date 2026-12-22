@@ -1,6 +1,6 @@
 [package]
 name = "ncmd"
-version = "1.0.2hf"
+version = "1.0.2-hf"
 edition = "2024"
 description = "Control Windows and Linux from the command line — a modern NirCmd, written in Rust"
 license = "MIT"
@@ -25,7 +25,7 @@ png = "0.17"
 windows-core = "0.61"
 
 [target.'cfg(windows)'.dependencies.windows]
-version = "0.61"
+version = "1.0.2-hf"
 features = [
     "Devices_Radios",
     "Win32_Devices_DeviceAndDriverInstallation",
