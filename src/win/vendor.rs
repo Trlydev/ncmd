@@ -3,9 +3,9 @@
 //! - NVIDIA: NVIDIA's driver lookup service (Game Ready), silent install
 //! - AMD Radeon: the newest Adrenalin from AMD's driver page / release notes, silent install
 //! - AMD chipset (boards with an AMD chipset): AMD's version.txt, silent install
-//! - Intel graphics, Wi-Fi, Bluetooth, LAN, NPU: the feed Intel's own update assistant reads. Intel
-//!   marks these packages as not for silent installs, so they are downloaded and verified, and the
-//!   user starts them.
+//! - Intel graphics, NPU, Wi-Fi, Bluetooth, LAN: the feed Intel's own update assistant reads,
+//!   installed with the silent switches Intel documents for each package (LAN is a driver folder:
+//!   pnputil). A package of an unknown kind is downloaded and verified, and the user starts it.
 //!
 //! Every step has a fallback: a second product list for NVIDIA, other file names for AMD, the last
 //! good copy of a list when its server is down, and Windows Update for any maker that can't be
@@ -271,7 +271,7 @@ fn amd_chipset() -> Result<Option<Item>> {
 // ------------------------------------------------------------------ Intel
 
 /// The driver list Intel's Driver & Support Assistant uses (a zip; Windows' tar unpacks it).
-fn intel_feed() -> Result<Value> {
+pub(super) fn intel_feed() -> Result<Value> {
     cached("intel-drivers.json", DAY, || {
         let zip = std::env::temp_dir().join(format!("ncmd-intel-{}.zip", std::process::id()));
         ncmd_client::web_download("https://dsadata.intel.com/data/en", None, &zip)?;
@@ -303,6 +303,19 @@ fn id_matches(pattern: &str, id: &str) -> bool {
 fn intel_os() -> String {
     let rel = reg_s(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "DisplayVersion").unwrap_or_default().to_lowercase();
     format!("windows-{}-{rel}-64", if windows_build() >= 22000 { 11 } else { 10 })
+}
+
+/// How an Intel package is installed, by its file name; "intel" = not known, left to the user.
+pub(super) fn intel_source(url: &str) -> &'static str {
+    let f = url.rsplit('/').next().unwrap_or("").to_lowercase();
+    match f.rsplit('.').next() {
+        Some("exe") if f.starts_with("gfx_win_") => "intel-graphics",
+        Some("exe") if f.starts_with("npu_win_") => "intel-npu",
+        Some("exe") if f.starts_with("wifi-") => "intel-wifi",
+        Some("exe") if f.starts_with("bt-") => "intel-bluetooth",
+        Some("zip") if f.starts_with("wired_driver_") => "intel-lan",
+        _ => "intel",
+    }
 }
 
 /// Newer Intel drivers for these devices, one item per package.
@@ -338,7 +351,9 @@ fn intel(devs: &[Device], feed: &Value, os: &str) -> Vec<Item> {
             let (Some(to), true) = (newest(pool.iter().copied()), pool.iter().all(|v| older(&d.version, v))) else { continue };
             if best.as_ref().is_none_or(|(v, _)| older(v, to)) {
                 let kind = if d.class == "Display" { "gpu" } else { "driver" };
-                best = Some((to.to_string(), Item { kind: kind.into(), name: format!("{} (download only)", d.name), from: d.version.clone(), to: to.into(), source: "intel".into(), id: url.into() }));
+                let source = intel_source(url);
+                let name = if source == "intel" { format!("{} (download only)", d.name) } else { d.name.clone() };
+                best = Some((to.to_string(), Item { kind: kind.into(), name, from: d.version.clone(), to: to.into(), source: source.into(), id: url.into() }));
             }
         }
         if let Some((_, i)) = best
@@ -352,66 +367,98 @@ fn intel(devs: &[Device], feed: &Value, os: &str) -> Vec<Item> {
 
 // ------------------------------------------------------------------ all of them
 
+#[derive(Default)]
 pub struct Found {
     pub items: Vec<Item>,
     /// Makers whose graphics driver was checked at the source: Windows Update's (older) copy of it
     /// must not be offered too.
     pub gpu_checked: Vec<&'static str>,
+    pub notes: Vec<String>,
+}
+
+impl Found {
+    fn note(n: String) -> Self {
+        Found { notes: vec![n], ..Default::default() }
+    }
 }
 
 /// The makers' newest drivers for this PC. A maker that can't be asked becomes a note, and Windows
 /// Update's driver stays in the list for it.
-pub fn gather(notes: &mut Vec<String>) -> Found {
-    let mut f = Found { items: vec![], gpu_checked: vec![] };
+pub fn gather() -> Found {
+    let mut f = Found::default();
     if std::env::var("PROCESSOR_ARCHITEW6432").or_else(|_| std::env::var("PROCESSOR_ARCHITECTURE")).is_ok_and(|a| a.eq_ignore_ascii_case("ARM64")) {
         return f; // the makers' packages are x64; ARM PCs get everything from Windows Update
     }
-    let devs = hardware::present();
+    let devs = &hardware::present();
     let laptop = hardware::laptop();
     let gpus = |ven: &str| devs.iter().filter(|d| d.class.eq_ignore_ascii_case("Display") && d.has_vendor(ven)).collect::<Vec<_>>();
+    let (nv, amd) = (gpus("VEN_10DE"), gpus("VEN_1002"));
 
-    for g in gpus("VEN_10DE") {
-        match nvidia(g, laptop) {
-            Ok(i) => {
-                if !f.gpu_checked.contains(&"nvidia") {
-                    f.gpu_checked.push("nvidia");
+    // every maker is asked at the same time; the results keep this order
+    let parts = std::thread::scope(|t| {
+        let mut jobs = Vec::new();
+        if !nv.is_empty() {
+            jobs.push(t.spawn(|| timed("NVIDIA", || {
+                let mut f = Found::default();
+                for g in &nv {
+                    match nvidia(g, laptop) {
+                        Ok(i) => {
+                            f.gpu_checked = vec!["nvidia"];
+                            // two cards, one driver package
+                            f.items.extend(i.filter(|i| !f.items.iter().any(|o| o.id == i.id)));
+                        }
+                        Err(e) => f.notes.push(format!("{}: {e:#} — using Windows Update for it", g.name)),
+                    }
                 }
-                // two cards, one driver package
-                f.items.extend(i.filter(|i| !f.items.iter().any(|o| o.id == i.id)));
-            }
-            Err(e) => notes.push(format!("{}: {e:#} — using Windows Update for it", g.name)),
+                f
+            })));
         }
-    }
-    let amd = gpus("VEN_1002");
-    if !amd.is_empty() {
-        match amd_gpu(&amd) {
-            Ok(i) => {
-                f.gpu_checked.push("amd");
-                f.items.extend(i);
-            }
-            Err(e) => notes.push(format!("AMD graphics: {e:#} — using Windows Update for it")),
+        if !amd.is_empty() {
+            jobs.push(t.spawn(|| timed("AMD graphics", || match amd_gpu(&amd) {
+                Ok(i) => Found { items: i.into_iter().collect(), gpu_checked: vec!["amd"], notes: vec![] },
+                Err(e) => Found::note(format!("AMD graphics: {e:#} — using Windows Update for it")),
+            })));
         }
-    }
-    // an AMD chipset on the board, not just an AMD CPU (VMs emulate Intel chipsets)
-    if devs.iter().any(|d| d.has_vendor("VEN_1022")) {
-        match amd_chipset() {
-            Ok(i) => f.items.extend(i),
-            Err(e) => notes.push(format!("AMD chipset: {e:#} — using Windows Update for it")),
+        // an AMD chipset on the board, not just an AMD CPU (VMs emulate Intel chipsets)
+        if devs.iter().any(|d| d.has_vendor("VEN_1022")) {
+            jobs.push(t.spawn(|| timed("AMD chipset", || match amd_chipset() {
+                Ok(i) => Found { items: i.into_iter().collect(), ..Default::default() },
+                Err(e) => Found::note(format!("AMD chipset: {e:#} — using Windows Update for it")),
+            })));
         }
-    }
-    if devs.iter().any(|d| d.has_vendor("VEN_8086") || d.has_vendor("VID_8087")) {
-        match intel_feed() {
-            Ok(feed) => {
-                let i = intel(&devs, &feed, &intel_os());
-                if !i.is_empty() {
-                    notes.push("Intel doesn't allow silent installs: ncmd downloads and verifies those, you start them (laptop makers may have their own version)".into());
+        if devs.iter().any(|d| d.has_vendor("VEN_8086") || d.has_vendor("VID_8087")) {
+            jobs.push(t.spawn(|| timed("Intel", || match intel_feed() {
+                Ok(feed) => {
+                    let mut f = Found { items: intel(devs, &feed, &intel_os()), ..Default::default() };
+                    if f.items.iter().any(|x| is_network(&x.source)) {
+                        f.notes.push("installing a network driver drops the connection for a moment".into());
+                    }
+                    f
                 }
-                f.items.extend(i);
-            }
-            Err(e) => notes.push(format!("Intel: {e:#} — using Windows Update for it")),
+                Err(e) => Found::note(format!("Intel: {e:#} — using Windows Update for it")),
+            })));
         }
+        jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Found::note("a driver check failed unexpectedly — using Windows Update for it".into()))).collect::<Vec<_>>()
+    });
+    for p in parts {
+        f.items.extend(p.items);
+        f.gpu_checked.extend(p.gpu_checked);
+        f.notes.extend(p.notes);
     }
     f
+}
+
+/// Run a check and log how long it took (`ncmd -v update … --check`).
+pub fn timed<T>(what: &str, f: impl FnOnce() -> T) -> T {
+    let t = std::time::Instant::now();
+    let r = f();
+    debug!("updates: {what} checked in {:.1} s", t.elapsed().as_secs_f32());
+    r
+}
+
+/// Installing these can cut the connection: they go last, after every download.
+pub fn is_network(source: &str) -> bool {
+    matches!(source, "intel-lan" | "intel-wifi")
 }
 
 // ------------------------------------------------------------------ install
@@ -422,6 +469,12 @@ pub fn installer_spec(source: &str) -> Option<(&'static str, &'static [&'static 
         "nvidia" => Some(("NVIDIA Corporation", &["-s", "-noreboot"])),
         "amd" => Some(("Advanced Micro Devices, Inc.", &["-INSTALL"])),
         "amd-chipset" => Some(("Advanced Micro Devices, Inc.", &["/S"])),
+        // -s: documented in the packages' installation_readme.txt; it never restarts or downgrades
+        "intel-graphics" | "intel-npu" => Some(("Intel Corporation", &["-s"])),
+        // WiX bundles. Intel's article says "-q -s", but the Bluetooth one then waits forever, and
+        // without /norestart a quiet bundle may restart the PC by itself
+        "intel-wifi" | "intel-bluetooth" => Some(("Intel Corporation", &["/quiet", "/norestart"])),
+        "intel-lan" => Some(("Intel Corporation", &[])),
         _ => None,
     }
 }
@@ -430,27 +483,121 @@ pub fn handles(source: &str) -> bool {
     source == "intel" || installer_spec(source).is_some()
 }
 
+fn is_wifi(name: &str) -> bool {
+    let n = name.to_lowercase();
+    ["wi-fi", "wifi", "wireless"].iter().any(|w| n.contains(w))
+}
+
 /// What's installed now for a source, to see whether an installer really changed it.
 fn current_versions(source: &str) -> Vec<String> {
-    let ven = match source {
-        "nvidia" => "VEN_10DE",
-        "amd" => "VEN_1002",
+    let (ven, class) = match source {
+        "nvidia" => ("VEN_10DE", "Display"),
+        "amd" => ("VEN_1002", "Display"),
+        "intel-graphics" => ("VEN_8086", "Display"),
+        "intel-npu" => ("VEN_8086", "ComputeAccelerator"),
+        "intel-wifi" | "intel-lan" => ("VEN_8086", "Net"),
+        "intel-bluetooth" => ("8087", "Bluetooth"),
         _ => return installed("AMD Chipset Software").into_iter().collect(),
     };
-    let mut v: Vec<String> = hardware::present().into_iter().filter(|d| d.class.eq_ignore_ascii_case("Display") && d.has_vendor(ven)).map(|d| if source == "nvidia" { nvidia_version(&d.version).unwrap_or(d.version) } else { d.version }).collect();
+    let mut v: Vec<String> = hardware::present().into_iter().filter(|d| d.class.eq_ignore_ascii_case(class) && d.has_vendor(ven) && (class != "Net" || is_wifi(&d.name) == (source == "intel-wifi"))).map(|d| if source == "nvidia" { nvidia_version(&d.version).unwrap_or(d.version) } else { d.version }).collect();
     v.dedup();
     v
+}
+
+/// The LAN package is a zip without a signature of its own: it must be the exact file in Intel's
+/// list (which we fetch ourselves). Windows then checks each driver's signature when adding it.
+fn verify_listed(file: &Path) -> Result<()> {
+    let name = file.file_name().context("bad file")?.to_string_lossy().to_string();
+    let feed = intel_feed()?;
+    let want = feed
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|x| x["Files"].as_array().into_iter().flatten())
+        .find(|f| f["Url"].as_str().is_some_and(|u| u.rsplit('/').next() == Some(&name)))
+        .and_then(|f| f["Hash"].as_str())
+        .with_context(|| format!("{name} isn't in Intel's driver list"))?;
+    let o = std::process::Command::new("certutil").arg("-hashfile").arg(file).arg("SHA1").output().context("check the download")?;
+    let got = String::from_utf8_lossy(&o.stdout).lines().map(|l| l.replace(' ', "").trim().to_string()).find(|l| l.len() == 40 && l.chars().all(|c| c.is_ascii_hexdigit())).unwrap_or_default();
+    if want.len() != 40 || !got.eq_ignore_ascii_case(want) {
+        bail!("{name} doesn't match Intel's checksum (incomplete download?) — not installing it");
+    }
+    Ok(())
+}
+
+/// The driver files (.inf) in the unpacked LAN package for these network cards on this Windows.
+fn lan_infs(dir: &Path, win11: bool, ids: &[String]) -> Vec<PathBuf> {
+    // PCI\VEN_8086&DEV_15F3&… -> VEN_8086&DEV_15F3
+    let short: Vec<String> = ids.iter().filter_map(|i| i.split_once("VEN_8086&DEV_").map(|x| format!("VEN_8086&DEV_{}", x.1.chars().take(4).collect::<String>()))).collect();
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                todo.push(p);
+            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("inf"))
+                && d.file_name().is_some_and(|n| n.eq_ignore_ascii_case(if win11 { "W11" } else { "NDIS68" }))
+            {
+                // UTF-16 or ASCII: compare without the zero bytes
+                let text: Vec<u8> = std::fs::read(&p).unwrap_or_default().into_iter().filter(|b| *b != 0).collect();
+                let text = String::from_utf8_lossy(&text).to_uppercase();
+                if short.iter().any(|s| text.contains(s.as_str())) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn install_lan(zip: &Path) -> Result<String> {
+    verify_listed(zip)?;
+    let before = current_versions("intel-lan");
+    let dir = zip.with_extension("unpacked");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let r = (|| {
+        let st = std::process::Command::new("tar.exe").arg("-xf").arg(zip).arg("-C").arg(&dir).status().context("unpack")?;
+        if !st.success() {
+            bail!("couldn't unpack {}", zip.display());
+        }
+        let ids: Vec<String> = hardware::present().into_iter().filter(|d| d.class.eq_ignore_ascii_case("Net")).flat_map(|d| d.ids).collect();
+        let infs = lan_infs(&dir, windows_build() >= 22000, &ids);
+        if infs.is_empty() {
+            bail!("the package has no driver for this PC's network card");
+        }
+        let mut reboot = false;
+        for i in &infs {
+            info!("vendor: pnputil {}", i.display());
+            let o = std::process::Command::new("pnputil").arg("/add-driver").arg(i).arg("/install").output().context("pnputil")?;
+            let code = o.status.code().unwrap_or(-1);
+            reboot |= matches!(code, 3010 | 1641);
+            // 259: already there / nothing newer to do
+            if !matches!(code, 0 | 259 | 3010 | 1641) {
+                bail!("Windows refused the driver (pnputil {code}): {}", String::from_utf8_lossy(&o.stdout).trim().lines().last().unwrap_or("").trim());
+            }
+        }
+        std::thread::sleep(Duration::from_secs(2)); // the card restarts on the new driver
+        outcome("intel-lan", if reboot { 3010 } else { 0 }, &before, &current_versions("intel-lan"))
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    r
 }
 
 /// Verify and run an installer, then report what Windows says is installed.
 pub fn run_installer(file: &Path, source: &str) -> Result<String> {
     let (who, args) = installer_spec(source).context("unknown driver source")?;
+    if source == "intel-lan" {
+        return install_lan(file);
+    }
     let _held = super::signature::verify(file, who)?; // nobody can swap the file while it runs
     let before = current_versions(source);
     info!("vendor: running {} {args:?} (now: {before:?})", file.display());
     let mut child = std::process::Command::new(file).args(args).spawn().context("start the installer")?;
     // a silent installer that waits for input (on a screen nobody sees) must not hang forever
-    let limit = Duration::from_secs(if source == "amd-chipset" { 15 * 60 } else { 45 * 60 });
+    let limit = Duration::from_secs(if matches!(source, "amd-chipset" | "intel-npu" | "intel-wifi" | "intel-bluetooth") { 15 * 60 } else { 45 * 60 });
     let t = std::time::Instant::now();
     let code = loop {
         if let Some(st) = child.try_wait()? {
@@ -470,19 +617,37 @@ pub fn run_installer(file: &Path, source: &str) -> Result<String> {
 }
 
 fn outcome(source: &str, code: i32, before: &[String], after: &[String]) -> Result<String> {
-    let reboot = code == 3010 || code == 1641 || (source == "nvidia" && code == 1);
+    let intel = matches!(source, "intel-graphics" | "intel-npu");
+    // the package's wrapper adds 1000 to the installer's own code (seen: 8 -> 1008)
+    let code = if intel && (1000..1100).contains(&code) { code - 1000 } else { code };
+    let reboot = code == 3010 || code == 1641 || (source == "nvidia" && code == 1) || (intel && matches!(code, 2 | 14 | 17 | 18));
     let now = after.join(", ");
+    // Intel's documented reasons
+    let why = match code {
+        8 if intel => Some("no driver in the package fits this device"),
+        11 if intel => Some("not enough disk space"),
+        13 if intel => Some("the PC has to be restarted first"),
+        15 if intel => Some("a running program is in the way; close your apps and try again"),
+        16 if intel => Some("another installation is running"),
+        _ => None,
+    };
     if after != before && !after.is_empty() {
         return Ok(format!("installed, now {now}{}", if reboot { " — restart the PC to finish" } else { "" }));
     }
     if reboot {
         return Ok("installed — restart the PC to finish".into());
     }
+    if let Some(w) = why {
+        bail!("{w}");
+    }
     if code != 0 {
         bail!("the installer ended with code {code} and the driver is unchanged{}", if now.is_empty() { String::new() } else { format!(" ({now})") });
     }
     if source == "amd-chipset" && now.is_empty() {
         bail!("the installer finished, but no AMD chipset package is installed (not a supported board?)");
+    }
+    if now.is_empty() {
+        bail!("the installer finished, but Windows doesn't show a device using the driver");
     }
     Ok(format!("the installer finished, but Windows still reports {now} — restart the PC, then check again"))
 }
@@ -506,17 +671,23 @@ fn fetch_intel(item: &Item) -> Result<String> {
     } else if !zip {
         super::signature::verify(&file, "Intel Corporation")?;
     }
-    Ok(format!("downloaded to {} — {} to install it (Intel doesn't allow silent installs)", file.display(), if zip { "unpack it and run its setup" } else { "run it" }))
+    Ok(format!("downloaded to {} — {} to install it (ncmd doesn't know this package's silent mode)", file.display(), if zip { "unpack it and run its setup" } else { "run it" }))
 }
 
-pub fn install(item: &Item) -> Result<String> {
+/// What `download` leaves behind: a verified installer, or a finished job with its message.
+pub enum Got {
+    File(PathBuf),
+    Done(String),
+}
+
+/// Download one driver package and check that it's the maker's.
+pub fn download(item: &Item) -> Result<Got> {
     if item.source == "intel" {
-        return fetch_intel(item);
+        return fetch_intel(item).map(Got::Done);
     }
     let (who, _) = installer_spec(&item.source).context("unknown driver source")?;
     // before downloading a gigabyte: can we install at all?
-    let elevated = crate::util::is_elevated();
-    if !elevated && !crate::agent::service::reachable() {
+    if !crate::util::is_elevated() && !crate::agent::service::reachable() {
         bail!("driver installers need an elevated terminal, or the ncmd service: `ncmd agent service on`");
     }
     let dir = std::env::temp_dir().join("ncmd-drivers");
@@ -524,12 +695,31 @@ pub fn install(item: &Item) -> Result<String> {
     let file = dir.join(item.id.rsplit('/').next().unwrap_or("driver.exe"));
     println!("downloading {} …", item.name);
     let referer = item.source.starts_with("amd").then_some(AMD_REFERER);
-    let r = (|| {
-        ncmd_client::web_download(&item.id, referer, &file)?;
-        drop(super::signature::verify(&file, who)?);
-        println!("installing {} (the screen may flicker) …", item.name);
-        if elevated { run_installer(&file, &item.source) } else { crate::agent::service::install_driver(&file, &item.source) }
-    })();
+    let r = ncmd_client::web_download(&item.id, referer, &file).and_then(|_| match item.source.as_str() {
+        "intel-lan" => verify_listed(&file),
+        _ => super::signature::verify(&file, who).map(drop),
+    });
+    match r {
+        Ok(()) => Ok(Got::File(file)),
+        Err(e) => {
+            let _ = std::fs::remove_file(&file);
+            Err(e)
+        }
+    }
+}
+
+/// Install a downloaded package silently (here, or through the service) and delete it.
+pub fn install(item: &Item, got: Got) -> Result<String> {
+    let file = match got {
+        Got::File(f) => f,
+        Got::Done(m) => return Ok(m),
+    };
+    println!("installing {} ({}) …", item.name, match item.source.as_str() {
+        s if is_network(s) => "the connection drops for a moment",
+        "intel-bluetooth" | "intel-npu" | "amd-chipset" => "this takes a moment",
+        _ => "the screen may flicker",
+    });
+    let r = if crate::util::is_elevated() { run_installer(&file, &item.source) } else { crate::agent::service::install_driver(&file, &item.source) };
     let _ = std::fs::remove_file(&file);
     r
 }
@@ -585,6 +775,9 @@ mod tests {
         let os = "windows-11-25h2-64";
         let i = intel(&[dev("AX210", "Net", wifi, "23.40.0.4")], &feed, os);
         assert_eq!((i.len(), i[0].to.as_str(), i[0].source.as_str()), (1, "24.90.0.3", "intel"));
+        for (f, src) in [("WiFi-24.90.0-Driver64-Win10-Win11.exe", "intel-wifi"), ("BT-24.90.0-64UWD-Win10-Win11.exe", "intel-bluetooth"), ("gfx_win_101.9261.exe", "intel-graphics"), ("npu_win_32.0.100.5600.exe", "intel-npu"), ("Wired_driver_31.3_x64.zip", "intel-lan"), ("win64_15.45.34.5174.exe", "intel")] {
+            assert_eq!(intel_source(&format!("https://downloadmirror.intel.com/1/{f}")), src);
+        }
         assert!(intel(&[dev("AX210", "Net", wifi, "24.90.0.3")], &feed, os).is_empty());
         assert!(intel(&[dev("AX210", "Net", wifi, "23.40.0.4")], &feed, "windows-10-1507-64").is_empty());
         // between two candidate lines: not provably outdated, so not offered
@@ -600,6 +793,33 @@ mod tests {
         assert!(outcome("amd", 7, &v("1"), &v("1")).is_err());
         assert!(outcome("amd", 0, &v("1"), &v("1")).unwrap().contains("still reports 1"));
         assert!(outcome("amd-chipset", 0, &[], &[]).is_err());
+        assert!(outcome("intel-graphics", 14, &v("1"), &v("1")).unwrap().contains("restart"));
+        assert!(outcome("intel-graphics", 1014, &v("1"), &v("1")).unwrap().contains("restart"));
+        assert!(outcome("intel-npu", 1008, &[], &[]).unwrap_err().to_string().contains("fits this device"));
+        assert!(outcome("intel-wifi", 0, &[], &[]).is_err());
+        assert!(is_wifi("Intel(R) Wi-Fi 6E AX211 160MHz") && is_wifi("Intel(R) Dual Band Wireless-AC 8265") && !is_wifi("Intel(R) Ethernet Controller I225-V"));
+        assert!(outcome("intel-graphics", 8, &v("1"), &v("1")).unwrap_err().to_string().contains("fits this device"));
+    }
+
+    /// The real packages' silent mode on a PC without the hardware: NCMD_PKG=<folder with them>
+    #[test]
+    #[ignore]
+    fn live_silent() {
+        let dir = PathBuf::from(std::env::var("NCMD_PKG").unwrap());
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let src = intel_source(&e.path().display().to_string().replace('\\', "/"));
+            let t = std::time::Instant::now();
+            let r = if src == "intel-lan" {
+                verify_listed(&e.path()).unwrap();
+                let out = dir.join("lan");
+                std::fs::create_dir_all(&out).unwrap();
+                assert!(std::process::Command::new("tar.exe").arg("-xf").arg(e.path()).arg("-C").arg(&out).status().unwrap().success());
+                Ok(format!("{:?}", lan_infs(&out, true, &[r"PCI\VEN_8086&DEV_15F3&SUBSYS_00008086".into()])))
+            } else {
+                run_installer(&e.path(), src)
+            };
+            println!("{src}: {r:?} after {} s", t.elapsed().as_secs());
+        }
     }
 
     /// Real servers, pretend devices: `cargo test live_sources -- --ignored --nocapture` on Windows.

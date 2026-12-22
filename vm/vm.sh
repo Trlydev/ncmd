@@ -176,7 +176,7 @@ test)
             vssh 'ncmd remote on --password vm-test-pass --name vmpc' >/dev/null 2>&1 || echo "FAIL  ssh: remote on"
             for i in $(seq 1 30); do vssh 'ncmd remote status' 2>/dev/null | grep -q ', listening' && break; sleep 2; done
             # the discovery (UDP) listener starts a moment after the TCP one
-            for i in 1 2 3; do n=$("$LX" discover | grep -c '^vmpc '); [[ $n == 1 ]] && break; done
+            for i in 1 2 3; do n=$("$LX" discover | grep -c '^vmpc ') || true; [[ $n == 1 ]] && break; done
             r "linux: discover" "$n" "1"
             r "linux: login" "$("$LX" login vmpc --password vm-test-pass | cut -c1-17)" "logged in to 'vmp"
             r "linux: run" "$("$LX" run win list | grep -c 'Program Manager')" "1"

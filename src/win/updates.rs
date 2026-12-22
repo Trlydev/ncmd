@@ -18,9 +18,18 @@ fn session() -> Result<IUpdateSession> {
     Ok(s)
 }
 
-/// Search Windows Update. Drivers Windows calls "optional" are only listed when asked for by
-/// deployment action; if this Windows doesn't know that criterion, the plain search still works.
-fn search(s: &IUpdateSession, criteria: &str, optional: bool) -> Result<IUpdateCollection> {
+const NEW_DRIVERS: &str = "IsInstalled=0 and IsHidden=0 and Type='Driver'";
+const NEW_SOFTWARE: &str = "IsInstalled=0 and IsHidden=0 and Type='Software'";
+
+/// Search Windows Update: for drivers, or everything. This is the slowest check by far (5 to 25 s
+/// each) and Windows runs searches one after another, so it's always a single one. Drivers Windows
+/// calls "optional" are only listed when asked for by deployment action; if this Windows doesn't
+/// know that criterion, the plain search still works.
+fn search(s: &IUpdateSession, scope: Scope) -> Result<IUpdateCollection> {
+    let criteria = |optional: &str| match scope {
+        Scope::Drivers => format!("{NEW_DRIVERS}{optional}"),
+        Scope::All => format!("({NEW_DRIVERS}{optional}) or ({NEW_SOFTWARE})"),
+    };
     let run = |c: &str| -> windows::core::Result<IUpdateCollection> {
         unsafe {
             let r = s.CreateUpdateSearcher()?.Search(&BSTR::from(c))?;
@@ -33,10 +42,9 @@ fn search(s: &IUpdateSession, criteria: &str, optional: bool) -> Result<IUpdateC
             r.Updates()
         }
     };
-    if optional && let Ok(u) = run(&format!("{criteria} and DeploymentAction=*")) {
-        return Ok(u);
-    }
-    run(criteria).map_err(|e| match e.code().0 as u32 {
+    // ask again only if the criterion was the problem: when offline each try takes long
+    let r = run(&criteria(" and DeploymentAction=*")).or_else(|e| if e.code().0 as u32 == 0x8024_0032 { run(&criteria("")) } else { Err(e) });
+    r.map_err(|e| match e.code().0 as u32 {
         0x8007_0422 => anyhow::anyhow!("the Windows Update service is turned off on this PC, so its updates aren't listed"),
         // name / connection / timeout errors of WinHTTP and the update agent
         0x8024_402C | 0x8024_4022 | 0x8024_0438 | 0x8007_2EE0..=0x8007_2EFF | 0x8007_2F00..=0x8007_2F8F => anyhow::anyhow!("Windows Update can't be reached, so its updates aren't listed (no internet, or a firewall?)"),
@@ -44,43 +52,34 @@ fn search(s: &IUpdateSession, criteria: &str, optional: bool) -> Result<IUpdateC
     })
 }
 
-/// `gpu_checked`: graphics makers already asked directly; Windows Update's copy of their display
-/// driver is older and installing it would undo the newer one.
-fn windows_update(scope: Scope, gpu_checked: &[&str]) -> Result<Vec<Item>> {
-    let s = session()?;
-    let mut lists = vec![search(&s, "IsInstalled=0 and IsHidden=0 and Type='Driver'", true)?];
-    if scope == Scope::All {
-        lists.push(search(&s, "IsInstalled=0 and IsHidden=0 and Type='Software'", false)?);
-    }
-    let mut out: Vec<Item> = Vec::new();
+/// One Windows Update search. Also returns each driver's class and provider.
+fn windows_update(scope: Scope) -> Result<Vec<(Item, String, String)>> {
+    let _com = crate::common::com::Com::init(); // runs on its own thread
+    let ups = search(&session()?, scope)?;
+    let mut out = Vec::new();
     unsafe {
-        for ups in lists {
-            for i in 0..ups.Count()? {
-                let u = ups.get_Item(i)?;
-                let id = u.Identity()?.UpdateID()?.to_string();
-                let title = u.Title()?.to_string();
-                let drv = if u.Type()? == utDriver { u.cast::<IWindowsDriverUpdate>().ok() } else { None };
-                let text = |r: windows::core::Result<BSTR>| r.map(|b| b.to_string()).unwrap_or_default();
-                let class = drv.as_ref().map(|d| text(d.DriverClass())).unwrap_or_default();
-                let provider = drv.as_ref().map(|d| text(d.DriverProvider())).unwrap_or_default();
-                if replaced_by_maker(&class, &provider, &title, gpu_checked) {
-                    debug!("updates: skipping '{title}' (checked with the maker)");
-                    continue;
-                }
-                let kind = match (u.Type()? == utDriver, class.eq_ignore_ascii_case("firmware")) {
-                    (true, true) => "firmware",
-                    (true, false) => "driver",
-                    _ => "windows",
-                };
-                if !out.iter().any(|o| o.id == id) {
-                    out.push(Item { kind: kind.into(), name: title, from: String::new(), to: String::new(), source: "windows-update".into(), id });
-                }
-            }
+        for i in 0..ups.Count()? {
+            let u = ups.get_Item(i)?;
+            let id = u.Identity()?.UpdateID()?.to_string();
+            let title = u.Title()?.to_string();
+            let driver = u.Type()? == utDriver;
+            let drv = if driver { u.cast::<IWindowsDriverUpdate>().ok() } else { None };
+            let text = |r: windows::core::Result<BSTR>| r.map(|b| b.to_string()).unwrap_or_default();
+            let class = drv.as_ref().map(|d| text(d.DriverClass())).unwrap_or_default();
+            let provider = drv.as_ref().map(|d| text(d.DriverProvider())).unwrap_or_default();
+            let kind = match (driver, class.eq_ignore_ascii_case("firmware")) {
+                (true, true) => "firmware",
+                (true, false) => "driver",
+                _ => "windows",
+            };
+            out.push((Item { kind: kind.into(), name: title, from: String::new(), to: String::new(), source: "windows-update".into(), id }, class, provider));
         }
     }
     Ok(out)
 }
 
+/// `gpu_checked`: graphics makers already asked directly; Windows Update's copy of their display
+/// driver is older and installing it would undo the newer one.
 fn replaced_by_maker(class: &str, provider: &str, title: &str, gpu_checked: &[&str]) -> bool {
     let text = format!("{provider} {title}").to_lowercase();
     let display = class.to_lowercase().contains("display") || class.to_lowercase().contains("video") || title.to_lowercase().contains("display");
@@ -163,20 +162,42 @@ fn ncmd_self() -> Option<Item> {
 }
 
 pub fn gather(scope: Scope) -> Result<(Vec<Item>, Vec<String>)> {
-    let mut notes = Vec::new();
+    use super::vendor::{self, timed};
+    let all = scope == Scope::All;
+    // every source at the same time: the check takes as long as the slowest one, not their sum
+    let (found, wu, apps) = std::thread::scope(|t| {
+        let makers = t.spawn(vendor::gather);
+        let wu = t.spawn(|| timed("Windows Update", || windows_update(scope)));
+        let mut apps = Vec::new();
+        if all {
+            apps.push(t.spawn(|| timed("winget", winget)));
+            apps.push(t.spawn(|| timed("Scoop", scoop)));
+            apps.push(t.spawn(|| timed("ncmd", || ncmd_self().into_iter().collect())));
+        }
+        let apps: Vec<Item> = apps.into_iter().flat_map(|j| j.join().unwrap_or_default()).collect();
+        let makers = makers.join();
+        if !wu.is_finished() {
+            eprintln!("waiting for Windows Update (Microsoft's servers can take half a minute)…");
+        }
+        (makers, wu.join().unwrap_or_else(|_| Err(anyhow::anyhow!("the Windows Update check failed unexpectedly"))), apps)
+    });
+    let found = found.map_err(|_| anyhow::anyhow!("the driver check failed unexpectedly"))?;
     // the makers' newest drivers first, then Windows Update for everything else; one source being
     // down doesn't hide the others
-    let found = super::vendor::gather(&mut notes);
-    let mut items = found.items;
-    match windows_update(scope, &found.gpu_checked) {
-        Ok(v) => items.extend(v),
+    let (mut items, mut notes) = (found.items, found.notes);
+    match wu {
+        Ok(v) => {
+            for (i, class, provider) in v {
+                if replaced_by_maker(&class, &provider, &i.name, &found.gpu_checked) {
+                    debug!("updates: skipping '{}' (checked with the maker)", i.name);
+                } else if !items.iter().any(|o| o.id == i.id) {
+                    items.push(i);
+                }
+            }
+        }
         Err(e) => notes.push(format!("{e:#}")),
     }
-    if scope == Scope::All {
-        items.extend(winget());
-        items.extend(scoop());
-        items.extend(ncmd_self());
-    }
+    items.extend(apps);
     Ok((items, notes))
 }
 
@@ -185,7 +206,7 @@ pub fn gather(scope: Scope) -> Result<(Vec<Item>, Vec<String>)> {
 pub fn install_ids_here(ids: &[String]) -> Result<String> {
     unsafe {
         let s = session()?;
-        let ups = search(&s, "IsInstalled=0 and IsHidden=0", true)?;
+        let ups = search(&s, Scope::All)?;
         let coll: IUpdateCollection = CoCreateInstance(&UpdateCollection, None, CLSCTX_ALL)?;
         let mut need_dl = false;
         for i in 0..ups.Count()? {
@@ -237,14 +258,48 @@ fn windows_update_install(ids: &[&str]) -> Result<String> {
 }
 
 pub fn install(items: &[Item]) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    let of = |src: &str| items.iter().filter(|i| i.source == src).map(|i| i.id.as_str()).collect::<Vec<_>>();
-    for i in items.iter().filter(|i| super::vendor::handles(&i.source)) {
-        match super::vendor::install(i) {
-            Ok(m) => out.push(format!("✓ {}: {m}", i.name)),
-            Err(e) => out.push(format!("✗ {}: {e:#}", i.name)),
+    use super::vendor;
+    // network drivers go last: they can cut the connection that asked for all this (LAN before
+    // Wi-Fi, as checking the LAN package needs the internet)
+    let mut makers: Vec<&Item> = items.iter().filter(|i| vendor::handles(&i.source)).collect();
+    makers.sort_by_key(|i| match i.source.as_str() {
+        "intel-lan" => 1,
+        "intel-wifi" => 2,
+        _ => 0,
+    });
+    let first = makers.iter().filter(|i| !vendor::is_network(&i.source)).count();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|t| {
+        // the next package downloads while the previous one installs. One download at a time: a
+        // single one already fills the line
+        let queue = &makers;
+        t.spawn(move || {
+            for i in queue {
+                let _ = tx.send((*i, vendor::download(i)));
+            }
+        });
+        let one = |(i, got): (&Item, Result<vendor::Got>)| match got.and_then(|g| vendor::install(i, g)) {
+            Ok(m) => format!("✓ {}: {m}", i.name),
+            Err(e) => format!("✗ {}: {e:#}", i.name),
+        };
+        let mut out: Vec<String> = rx.iter().take(first).map(one).collect();
+        install_others(items, &mut out);
+        // everything is downloaded before the connection may drop
+        let network: Vec<_> = rx.iter().collect();
+        out.extend(network.into_iter().map(one));
+        if items.iter().any(|i| i.source == "ncmd") {
+            match super::update::run(false, false) {
+                Ok(_) => out.push("✓ ncmd".into()),
+                Err(e) => out.push(format!("✗ ncmd: {e:#}")),
+            }
         }
-    }
+        Ok(out)
+    })
+}
+
+/// Windows Update, winget and Scoop.
+fn install_others(items: &[Item], out: &mut Vec<String>) {
+    let of = |src: &str| items.iter().filter(|i| i.source == src).map(|i| i.id.as_str()).collect::<Vec<_>>();
     let wu = of("windows-update");
     if !wu.is_empty() {
         match windows_update_install(&wu) {
@@ -262,13 +317,6 @@ pub fn install(items: &[Item]) -> Result<Vec<String>> {
             out.push(if st.is_ok_and(|s| s.success()) { format!("✓ {id} (scoop)") } else { format!("✗ {id}: scoop failed") });
         }
     }
-    if !of("ncmd").is_empty() {
-        match super::update::run(false, false) {
-            Ok(_) => out.push("✓ ncmd".into()),
-            Err(e) => out.push(format!("✗ ncmd: {e:#}")),
-        }
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -291,5 +339,27 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert_eq!(v[0], ("Mozilla Firefox".into(), "Mozilla.Firefox".into(), "130.0".into(), "131.0".into()));
         assert_eq!(v[1].1, "7zip.7zip");
+    }
+
+    /// Real downloads and installers from Intel's list, on a PC without the hardware (test VM only:
+    /// it leaves drivers in the driver store).
+    #[test]
+    #[ignore]
+    fn live_install() {
+        use super::super::vendor::{intel_feed, intel_source};
+        let feed = intel_feed().unwrap();
+        let urls: Vec<&str> = feed.as_array().unwrap().iter().flat_map(|x| x["Files"].as_array().into_iter().flatten()).filter_map(|f| f["Url"].as_str()).collect();
+        // asked for in the wrong order: the network ones must still come last
+        let items: Vec<_> = ["intel-wifi", "intel-lan", "intel-npu", "intel-bluetooth"]
+            .iter()
+            .map(|src| {
+                let url = urls.iter().find(|u| intel_source(u) == *src).unwrap();
+                super::Item { kind: "driver".into(), name: src.to_string(), from: String::new(), to: String::new(), source: src.to_string(), id: url.to_string() }
+            })
+            .collect();
+        let out = super::install(&items).unwrap();
+        println!("{out:#?}");
+        let order: Vec<usize> = ["intel-npu", "intel-bluetooth", "intel-lan", "intel-wifi"].iter().map(|n| out.iter().position(|l| l.contains(n)).unwrap()).collect();
+        assert_eq!(order, [0, 1, 2, 3]);
     }
 }

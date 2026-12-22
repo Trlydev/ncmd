@@ -161,7 +161,7 @@ an incompatible ncmd, the error names it and its version and says which side to 
 
 | | `update drivers` | `update all` |
 |---|---|---|
-| Windows | the makers' newest GPU / chipset drivers (NVIDIA Game Ready, AMD Software, AMD chipset) + Windows Update's driver and firmware updates (Intel, network, audio, storage, BIOS …) | all of that + the rest of Windows Update + winget and Scoop apps + ncmd |
+| Windows | the makers' newest drivers (NVIDIA Game Ready, AMD Software, AMD chipset, Intel graphics / Wi-Fi / Bluetooth / LAN / NPU) + Windows Update's driver and firmware updates (network, audio, storage, BIOS …) | all of that + the rest of Windows Update + winget and Scoop apps + ncmd |
 | Linux | kernel, firmware, CPU microcode, Mesa / Vulkan / NVIDIA / Xorg, device firmware (fwupd) | all system packages (pacman, apt, dnf, zypper) + Flatpak + firmware + ncmd |
 
 * Windows installs updates only from a local admin terminal or as SYSTEM: with the ncmd service
@@ -171,7 +171,9 @@ an incompatible ncmd, the error names it and its version and says which side to 
   boards. Downloaded from nvidia.com / amd.com, only run with the maker's valid signature, and
   installed silently; ncmd then reports the version Windows really has.
 * Intel graphics, Wi-Fi, Bluetooth, LAN and NPU: found through the list Intel's own assistant uses.
-  Intel doesn't allow silent installs, so ncmd downloads and verifies them and you start them.
+  Downloaded from intel.com, checked (Intel's signature; LAN: Intel's checksum) and installed
+  silently, without restarting the PC. Wi-Fi and LAN go last, as the connection drops for a moment.
+  The rare package of another kind is downloaded and verified, and you start it.
 * If a maker can't be asked, Windows Update's driver is offered instead; if it could, Windows
   Update's older copy of the same graphics driver is left out. A source that can't be reached is
   named, never counted as "up to date".
