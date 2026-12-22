@@ -235,7 +235,7 @@ pub fn installer_spec(source: &str) -> Option<(&'static str, &'static [&'static 
 
 /// Valid Authenticode signature whose signer contains `who`.
 pub fn signed_by(file: &Path, who: &str) -> Result<()> {
-    let ps = format!("$s = Get-AuthenticodeSignature -LiteralPath '{}'; \"$($s.Status)|$($s.SignerCertificate.Subject)\"", file.display().to_string().replace('\'', "''"));
+    let ps = format!("$s = Get-AuthenticodeSignature -LiteralPath '{}'; '{{0}}|{{1}}' -f $s.Status, $s.SignerCertificate.Subject", file.display().to_string().replace('\'', "''"));
     let mut c = std::process::Command::new("powershell.exe");
     {
         use std::os::windows::process::CommandExt;
