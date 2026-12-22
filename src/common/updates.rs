@@ -97,7 +97,15 @@ pub fn run(scope: Scope, opts: &Options, gather: impl FnOnce(Scope) -> Result<(V
         }
     }
     if items.is_empty() {
-        println!("{}", if scope == Scope::Drivers { "drivers and firmware are up to date" } else { "everything is up to date" });
+        // no all-clear when a source couldn't be asked
+        println!(
+            "{}",
+            match (notes.is_empty(), scope) {
+                (true, Scope::Drivers) => "drivers and firmware are up to date",
+                (true, Scope::All) => "everything is up to date",
+                (false, _) => "no updates found where ncmd could look:",
+            }
+        );
         show_notes();
         return Ok(0);
     }

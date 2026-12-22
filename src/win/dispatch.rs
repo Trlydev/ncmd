@@ -244,6 +244,7 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
         },
         Cmd::Help { topic } => help::help(&topic),
         Cmd::Completions { shell } => crate::cli::print_completions(shell)?,
+        Cmd::Settings { name, value } => crate::common::settings::run(name.as_deref(), value.as_deref(), json)?,
         Cmd::Bluetooth { state } => println!("{}", crate::win::desktop::look::bluetooth(state)?),
         Cmd::DarkMode { state } => println!("{}", crate::win::desktop::look::dark_mode(state)?),
         Cmd::Wallpaper { image, fit, monitor } => println!("{}", crate::win::desktop::look::wallpaper(image.as_deref(), fit, monitor)?),

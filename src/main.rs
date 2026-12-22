@@ -109,7 +109,17 @@ fn main() -> ExitCode {
     #[cfg(windows)]
     let _com = com::Com::init();
     let start = std::time::Instant::now();
-    let r = dispatch(cli.cmd, cli.json, &raw);
+    let eligible = common::elevate::eligible(&cli.cmd);
+    let mut r = dispatch(cli.cmd, cli.json, &raw);
+    // refused for lack of admin rights: get them, if the user turned that on
+    let mut hint = None;
+    if eligible && let Err(e) = &r && common::elevate::denied(e) {
+        let on = common::settings::auto_elevate();
+        match on.then(|| common::elevate::retry(&raw)).flatten() {
+            Some(again) => r = again,
+            None => hint = Some(common::elevate::hint(on)),
+        }
+    }
     let ms = start.elapsed().as_millis();
     match r {
         Ok(code) => {
@@ -119,6 +129,9 @@ fn main() -> ExitCode {
         Err(e) => {
             error!("{raw:?} FAILED ({ms} ms): {e:#}");
             eprintln!("ncmd: {e:#}");
+            if let Some(h) = hint {
+                eprintln!("      {h}");
+            }
             if !log::verbose() {
                 eprintln!("      (re-run with -v for a full trace; log: {})", log::path().display());
             }

@@ -915,7 +915,7 @@ pub fn download_verified(r: &Release, dir: &Path, file_name: &str) -> Result<Pat
 #[cfg(test)]
 mod tests {
     #[test]
-    fn versions() {
+    fn hotfix_and_prerelease_versions() {
         use super::newer;
         assert!(newer("0.10.2", "0.9.9") && newer("1.0.3", "1.0.2-hf") && newer("1.0.2-hf", "1.0.2") && newer("1.0.2-hf", "1.0.1"));
         assert!(newer("1.1.0", "1.1.0-rc1") && newer("v1.0.5", "1.0.4"));

@@ -204,6 +204,13 @@ test)
             "$LX" run admin reg set 'HKLM\Software\ncmdsmoke' X 3 --type dword >/dev/null 2>&1
             r "admin: HKLM write" "$("$LX" run reg get 'HKLM\Software\ncmdsmoke' X 2>&1 | tr -d '\r')" "3"
             "$LX" run admin reg del 'HKLM\Software\ncmdsmoke' --tree >/dev/null 2>&1
+            "$LX" run settings auto-elevate on >/dev/null 2>&1
+            "$LX" run reg set 'HKLM\Software\ncmdsmoke' X 4 --type dword >/dev/null 2>&1
+            r "auto-elevate: HKLM write" "$("$LX" run reg get 'HKLM\Software\ncmdsmoke' X 2>&1 | tr -d '\r')" "4"
+            "$LX" run reg del 'HKLM\Software\ncmdsmoke' --tree >/dev/null 2>&1
+            "$LX" run settings auto-elevate off >/dev/null 2>&1
+            rc=0; "$LX" run reg set 'HKLM\Software\ncmdsmoke' X 4 --type dword >/dev/null 2>&1 || rc=$?
+            r "auto-elevate: off refuses" "$rc" "1"
             "$LX" run lock >/dev/null 2>&1; sleep 4
             r "unlock: wrong password" "$(echo not-it | "$LX" run unlock 2>&1 | grep -c 'wrong password')" "1"
             r "unlock" "$(echo ncmd-test-vm | "$LX" run unlock 2>&1)" "unlocked"

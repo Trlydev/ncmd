@@ -37,6 +37,22 @@ fn pm() -> Option<&'static str> {
     ["pacman", "apt-get", "dnf", "zypper"].into_iter().find(|p| sys::have(p))
 }
 
+/// Like `lines`, but an exit code outside `ok` is a failed check (offline …), not "no updates".
+fn checked(prog: &str, args: &[&str], ok: &[i32], notes: &mut Vec<String>) -> Vec<String> {
+    match Command::new(prog).args(args).stdin(Stdio::null()).output() {
+        Ok(o) if o.status.code().is_some_and(|c| ok.contains(&c)) => String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect(),
+        Ok(o) => {
+            let e = String::from_utf8_lossy(&o.stderr).lines().rfind(|l| !l.trim().is_empty()).unwrap_or("no internet?").trim().to_string();
+            notes.push(format!("{prog} couldn't check for updates: {e}"));
+            vec![]
+        }
+        Err(e) => {
+            notes.push(format!("{prog}: {e}"));
+            vec![]
+        }
+    }
+}
+
 fn lines(prog: &str, args: &[&str]) -> Vec<String> {
     Command::new(prog).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect()).unwrap_or_default()
 }
@@ -50,7 +66,7 @@ fn packages(notes: &mut Vec<String>) -> Vec<Item> {
                 notes.push("install pacman-contrib to list Arch updates safely (ncmd never runs a partial `pacman -Sy`)".into());
                 return v;
             }
-            for l in lines("checkupdates", &[]) {
+            for l in checked("checkupdates", &[], &[0, 2], notes) {
                 // "linux 7.3.8.arch1-1 -> 7.3.9.arch1-1"
                 let f: Vec<&str> = l.split_whitespace().collect();
                 if f.len() >= 4 && f[2] == "->" {
@@ -71,7 +87,7 @@ fn packages(notes: &mut Vec<String>) -> Vec<Item> {
             }
         }
         Some("dnf") => {
-            for l in lines("dnf", &["check-update", "-q"]) {
+            for l in checked("dnf", &["check-update", "-q"], &[0, 100], notes) {
                 let f: Vec<&str> = l.split_whitespace().collect();
                 if f.len() == 3 && !l.starts_with(' ') {
                     let name = f[0].rsplit_once('.').map_or(f[0], |x| x.0);
@@ -80,7 +96,7 @@ fn packages(notes: &mut Vec<String>) -> Vec<Item> {
             }
         }
         Some("zypper") => {
-            for l in lines("zypper", &["-q", "list-updates"]) {
+            for l in checked("zypper", &["-q", "list-updates"], &[0], notes) {
                 let f: Vec<&str> = l.split('|').map(str::trim).collect();
                 if f.len() >= 6 && f[0] == "v" {
                     v.push(item(f[2], f[3], f[4], "zypper"));

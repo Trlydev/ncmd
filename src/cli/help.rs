@@ -244,6 +244,8 @@ static EXAMPLES: &[Ex] = &[
     ex(SETUP, "@all update all --yes", "update every PC you're logged in to"),
     ex(SETUP, "agent start", "start the agent now (it normally starts at logon)"),
     ex(SETUP, "agent autostart off", "don't start the agent at logon (on turns it back on)"),
+    ex(SETUP, "settings", "ncmd's settings and what they're set to"),
+    ex(SETUP, "settings auto-elevate on", "commands that need admin rights get them by themselves (no prompt; needs `ncmd admin`)"),
     ex(SETUP, "agent service on", "Windows: the service behind `unlock` (and `admin` with --allow-admin); elevated"),
     ex(SETUP, "admin reg set HKLM\\Software\\X Y 1", "run a command as administrator without a prompt (Windows, opt-in)"),
 

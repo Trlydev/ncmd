@@ -161,6 +161,13 @@ pub enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         command: Vec<String>,
     },
+    /// ncmd's settings: list them, or `ncmd settings auto-elevate on` to change one
+    #[command(alias = "setting", alias = "config")]
+    Settings {
+        /// auto-elevate, agent-autostart, default-pc, shell (Windows)
+        name: Option<String>,
+        value: Option<String>,
+    },
     /// Tab completion for your shell: `ncmd completions bash|zsh|fish|powershell` (prints the script;
     /// `ncmd install` sets it up for bash / zsh / fish on Linux)
     Completions {

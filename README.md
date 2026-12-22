@@ -166,15 +166,28 @@ an incompatible ncmd, the error names it and its version and says which side to 
 
 * Windows installs updates only from a local admin terminal or as SYSTEM: with the ncmd service
   (`ncmd agent service on`) it works from a normal terminal, over SSH and from other PCs.
-* NVIDIA: the newest Game Ready driver for your card from NVIDIA's driver lookup; AMD: the newest
-  AMD Software (Adrenalin) for Radeon GPUs and iGPUs, and AMD's chipset package on AMD boards. The
-  installers are downloaded from nvidia.com / amd.com, must carry the maker's valid signature, and
-  install silently (a time limit stops one that waits for input).
-* Intel's site refuses scripted downloads and its packages can't install silently, so Intel graphics
-  / chipset drivers come from Windows Update (newer ones: Intel Driver & Support Assistant).
+* NVIDIA: the newest Game Ready driver for your card (workstation cards: their own branch); AMD: the
+  newest AMD Software (Adrenalin) for Radeon GPUs and iGPUs, and AMD's chipset package on AMD
+  boards. Downloaded from nvidia.com / amd.com, only run with the maker's valid signature, and
+  installed silently; ncmd then reports the version Windows really has.
+* Intel graphics, Wi-Fi, Bluetooth, LAN and NPU: found through the list Intel's own assistant uses.
+  Intel doesn't allow silent installs, so ncmd downloads and verifies them and you start them.
+* If a maker can't be asked, Windows Update's driver is offered instead; if it could, Windows
+  Update's older copy of the same graphics driver is left out. A source that can't be reached is
+  named, never counted as "up to date".
 * Arch: a partial upgrade can break the system, so picking any pacman update upgrades all packages
   (`checkupdates` from pacman-contrib lists them safely). Package managers ask for the sudo password
   in your terminal.
+
+## Settings
+```
+ncmd settings                       # what there is, and what it's set to
+ncmd settings auto-elevate on       # commands that need admin rights get them by themselves
+```
+With `auto-elevate`, a command refused for lack of rights (`reg set HKLM\…`, `service stop …`,
+`proc kill …`, `file time …`) runs again with them: on Windows through `ncmd admin`, so it needs
+`ncmd agent service on --allow-admin` once; on Linux with sudo. Off by default. Also there:
+`agent-autostart`, `default-pc` and, on Windows, `shell`.
 
 ## Tab completion
 `ncmd install` sets it up for bash, zsh and fish on Linux. Otherwise:
@@ -338,7 +351,8 @@ vm/             Windows and Arch Linux test VMs and their smoke tests
 ```
 
 ## Releasing
-Bump `version` in Cargo.toml, commit, then `git tag v<version> && git push --tags`. The release
+`scripts/release.sh 1.0.5` (`DRY_RUN=1` to try it): checks the git identity and state, sets the
+version everywhere, commits, tags and pushes. The release
 workflow builds `ncmd.exe`, `ncmd-arm64.exe`, `ncmd-linux-x86_64` and `ncmd-linux-aarch64` (with
 `.sha256` files), attaches them to a GitHub release and updates `bucket/ncmd.json` (Scoop, x64 + arm64).
 CI (`.github/workflows/ci.yml`) runs the unit tests on Linux and Windows and builds every target on

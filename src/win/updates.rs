@@ -21,21 +21,27 @@ fn session() -> Result<IUpdateSession> {
 /// Search Windows Update. Drivers Windows calls "optional" are only listed when asked for by
 /// deployment action; if this Windows doesn't know that criterion, the plain search still works.
 fn search(s: &IUpdateSession, criteria: &str, optional: bool) -> Result<IUpdateCollection> {
-    unsafe {
-        let q = s.CreateUpdateSearcher()?;
-        if optional {
-            match q.Search(&BSTR::from(format!("{criteria} and DeploymentAction=*"))) {
-                Ok(r) => return Ok(r.Updates()?),
-                Err(e) => debug!("updates: optional search: {e}"),
+    let run = |c: &str| -> windows::core::Result<IUpdateCollection> {
+        unsafe {
+            let r = s.CreateUpdateSearcher()?.Search(&BSTR::from(c))?;
+            let code = r.ResultCode()?;
+            debug!("updates: '{c}' -> result {}, {} found", code.0, r.Updates()?.Count()?);
+            if code != orcSucceeded && code != orcSucceededWithErrors {
+                // the call can succeed while the search itself failed
+                return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8024_402C_u32 as i32)));
             }
+            r.Updates()
         }
-        let r = q.Search(&BSTR::from(criteria)).map_err(|e| match e.code().0 as u32 {
-            0x8007_0422 => anyhow::anyhow!("the Windows Update service is turned off on this PC"),
-            0x8024_402C | 0x8007_2EE7 | 0x8007_2EFD | 0x8024_4022 => anyhow::anyhow!("Windows Update can't be reached (no internet?)"),
-            c => anyhow::anyhow!("Windows Update search failed: {} (0x{c:08X})", e.message().trim()),
-        })?;
-        Ok(r.Updates()?)
+    };
+    if optional && let Ok(u) = run(&format!("{criteria} and DeploymentAction=*")) {
+        return Ok(u);
     }
+    run(criteria).map_err(|e| match e.code().0 as u32 {
+        0x8007_0422 => anyhow::anyhow!("the Windows Update service is turned off on this PC, so its updates aren't listed"),
+        // name / connection / timeout errors of WinHTTP and the update agent
+        0x8024_402C | 0x8024_4022 | 0x8024_0438 | 0x8007_2EE0..=0x8007_2EFF | 0x8007_2F00..=0x8007_2F8F => anyhow::anyhow!("Windows Update can't be reached, so its updates aren't listed (no internet, or a firewall?)"),
+        c => anyhow::anyhow!("Windows Update search failed, so its updates aren't listed: {} (0x{c:08X})", e.message().trim()),
+    })
 }
 
 /// `gpu_checked`: graphics makers already asked directly; Windows Update's copy of their display

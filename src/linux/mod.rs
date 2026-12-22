@@ -682,6 +682,7 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
         }
         Cmd::Help { topic } => crate::help::help(&topic),
         Cmd::Completions { shell } => crate::cli::print_completions(shell)?,
+        Cmd::Settings { name, value } => crate::common::settings::run(name.as_deref(), value.as_deref(), json)?,
         Cmd::Discover => return ncmd_client::cmd_discover(),
         Cmd::Login { target, key, password } => {
             let cred = match (key, password) {
