@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "ncmd"
-version = "1.0.7"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -512,7 +512,7 @@ dependencies = [
 
 [[package]]
 name = "ncmd-client"
-version = "1.0.7"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "if-addrs",
@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "ncmd-proto"
-version = "1.0.7"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "chacha20poly1305",
