@@ -101,6 +101,20 @@ pub fn install_updates(ids: Vec<String>) -> Result<String> {
     }
 }
 
+/// Is the service there to do something for us?
+pub fn reachable() -> bool {
+    call_quiet("ping").is_ok()
+}
+
+fn call_quiet(op: &str) -> Result<()> {
+    let mut p = connect()?;
+    let mut line = serde_json::to_vec(&Req { op: op.into(), ..Default::default() })?;
+    line.push(b'\n');
+    p.write_all(&line)?;
+    while crate::common::agentio::read_frame(&mut p)?.0 != 3 {}
+    Ok(())
+}
+
 /// A GPU / chipset maker's installer through the service (SYSTEM); it re-checks the signature.
 pub fn install_driver(file: &Path, source: &str) -> Result<String> {
     let mut p = connect()?;
@@ -470,6 +484,11 @@ fn handle(conn: File) -> Result<()> {
         "driver" => (|| -> Result<String> {
             let (Some(src), Some(source)) = (req.args.first(), req.args.get(1)) else { bail!("bad driver request") };
             crate::win::vendor::installer_spec(source).context("unknown driver source")?;
+            // drivers run in the kernel (and old signed ones can have holes): administrators only
+            unsafe {
+                let t = admin_token(pid).context("installing drivers")?;
+                let _ = CloseHandle(t);
+            }
             let dir = service_dir().join("drivers");
             std::fs::create_dir_all(&dir)?;
             let name = Path::new(src).file_name().context("bad file")?;
@@ -677,6 +696,35 @@ pub fn unlock_helper() -> Result<()> {
 
 // ------------------------------------------------------------------ admin
 
+/// The caller's administrator token: its own if it's elevated, else the elevated half of the split
+/// token. Fails for accounts that aren't administrators.
+unsafe fn admin_token(pid: u32) -> Result<HANDLE> {
+    unsafe {
+        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
+        let mut tok = HANDLE::default();
+        let r = OpenProcessToken(proc, TOKEN_QUERY | TOKEN_DUPLICATE, &mut tok);
+        let _ = CloseHandle(proc);
+        r?;
+        let elevated = |t: HANDLE| {
+            let (mut el, mut n) = (TOKEN_ELEVATION::default(), 0u32);
+            GetTokenInformation(t, TokenElevation, Some(&mut el as *mut _ as *mut c_void), size_of::<TOKEN_ELEVATION>() as u32, &mut n).is_ok() && el.TokenIsElevated != 0
+        };
+        if elevated(tok) {
+            return Ok(tok);
+        }
+        let (mut linked, mut n) = (TOKEN_LINKED_TOKEN::default(), 0u32);
+        let r = GetTokenInformation(tok, TokenLinkedToken, Some(&mut linked as *mut _ as *mut c_void), size_of::<TOKEN_LINKED_TOKEN>() as u32, &mut n);
+        let _ = CloseHandle(tok);
+        if r.is_ok() {
+            if elevated(linked.LinkedToken) {
+                return Ok(linked.LinkedToken);
+            }
+            let _ = CloseHandle(linked.LinkedToken);
+        }
+        bail!("your account isn't an administrator")
+    }
+}
+
 /// Run ncmd with the caller's elevated token, streaming its output to `out`.
 fn run_admin(pid: u32, req: &Req, out: &mut File) -> Result<i32> {
     if req.args.is_empty() {
@@ -684,26 +732,7 @@ fn run_admin(pid: u32, req: &Req, out: &mut File) -> Result<i32> {
     }
     info!("service: admin {:?} for pid {pid}", req.args);
     unsafe {
-        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
-        let mut tok = HANDLE::default();
-        let r = OpenProcessToken(proc, TOKEN_QUERY | TOKEN_DUPLICATE, &mut tok);
-        let _ = CloseHandle(proc);
-        r?;
-        // the elevated half of a split admin token (none: already elevated, or not an admin)
-        let mut linked = TOKEN_LINKED_TOKEN::default();
-        let mut n = 0u32;
-        let elevated = if GetTokenInformation(tok, TokenLinkedToken, Some(&mut linked as *mut _ as *mut c_void), size_of::<TOKEN_LINKED_TOKEN>() as u32, &mut n).is_ok() {
-            let _ = CloseHandle(tok);
-            linked.LinkedToken
-        } else {
-            tok
-        };
-        let mut el = TOKEN_ELEVATION::default();
-        let _ = GetTokenInformation(elevated, TokenElevation, Some(&mut el as *mut _ as *mut c_void), size_of::<TOKEN_ELEVATION>() as u32, &mut n);
-        if el.TokenIsElevated == 0 {
-            let _ = CloseHandle(elevated);
-            bail!("your account isn't an administrator");
-        }
+        let elevated = admin_token(pid)?;
         let mut primary = HANDLE::default();
         let r = DuplicateTokenEx(elevated, TOKEN_ALL_ACCESS, None, SecurityImpersonation, TokenPrimary, &mut primary);
         let _ = CloseHandle(elevated);

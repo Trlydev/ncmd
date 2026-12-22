@@ -89,7 +89,10 @@ pub fn run(scope: Scope, opts: &Options, gather: impl FnOnce(Scope) -> Result<(V
     };
     if opts.json {
         crate::util::print_json(&items);
-        if opts.check {
+        for n in &notes {
+            eprintln!("note: {n}");
+        }
+        if opts.check || items.is_empty() {
             return Ok(0);
         }
     }
@@ -131,10 +134,12 @@ pub fn run(scope: Scope, opts: &Options, gather: impl FnOnce(Scope) -> Result<(V
         }
     };
     let chosen: Vec<Item> = picked.iter().map(|&i| items[i].clone()).collect();
-    for line in install(&chosen)? {
+    let results = install(&chosen)?;
+    for line in &results {
         println!("{line}");
     }
-    Ok(0)
+    // scripts and other PCs need to know when something didn't install
+    Ok(if results.iter().any(|l| l.starts_with('✗')) { 1 } else { 0 })
 }
 
 #[cfg(test)]

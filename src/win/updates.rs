@@ -1,7 +1,6 @@
 //! Update sources on Windows: Windows Update (its official COM API; `drivers` asks it for driver
 //! and firmware updates only), winget and Scoop apps, and ncmd itself.
 
-use std::cell::RefCell;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
@@ -11,11 +10,6 @@ use windows::core::BSTR;
 
 use crate::common::updates::{Item, Scope};
 
-thread_local! {
-    /// What the search found, by update id (COM objects stay on this thread).
-    static FOUND: RefCell<Vec<(String, IUpdate)>> = const { RefCell::new(Vec::new()) };
-}
-
 fn session() -> Result<IUpdateSession> {
     let s: IUpdateSession = unsafe { CoCreateInstance(&UpdateSession, None, CLSCTX_ALL) }.context("Windows Update service")?;
     unsafe {
@@ -24,31 +18,67 @@ fn session() -> Result<IUpdateSession> {
     Ok(s)
 }
 
-fn windows_update(scope: Scope) -> Result<Vec<Item>> {
-    let criteria = match scope {
-        Scope::Drivers => "IsInstalled=0 and IsHidden=0 and Type='Driver'",
-        Scope::All => "IsInstalled=0 and IsHidden=0",
-    };
-    let mut out = Vec::new();
+/// Search Windows Update. Drivers Windows calls "optional" are only listed when asked for by
+/// deployment action; if this Windows doesn't know that criterion, the plain search still works.
+fn search(s: &IUpdateSession, criteria: &str, optional: bool) -> Result<IUpdateCollection> {
     unsafe {
-        let searcher = session()?.CreateUpdateSearcher()?;
-        let res = searcher.Search(&BSTR::from(criteria)).context("search Windows Update (offline?)")?;
-        let ups = res.Updates()?;
-        for i in 0..ups.Count()? {
-            let u = ups.get_Item(i)?;
-            let id = u.Identity()?.UpdateID()?.to_string();
-            let title = u.Title()?.to_string();
-            let kind = if u.Type()? == utDriver {
-                let class = u.cast::<IUpdate2>().ok().and_then(|_| u.cast::<IWindowsDriverUpdate>().ok()).and_then(|d| d.DriverClass().ok()).map(|b| b.to_string()).unwrap_or_default();
-                if class.eq_ignore_ascii_case("firmware") { "firmware" } else { "driver" }
-            } else {
-                "windows"
-            };
-            out.push(Item { kind: kind.into(), name: title, from: String::new(), to: String::new(), source: "windows-update".into(), id: id.clone() });
-            FOUND.with(|f| f.borrow_mut().push((id, u)));
+        let q = s.CreateUpdateSearcher()?;
+        if optional {
+            match q.Search(&BSTR::from(format!("{criteria} and DeploymentAction=*"))) {
+                Ok(r) => return Ok(r.Updates()?),
+                Err(e) => debug!("updates: optional search: {e}"),
+            }
+        }
+        let r = q.Search(&BSTR::from(criteria)).map_err(|e| match e.code().0 as u32 {
+            0x8007_0422 => anyhow::anyhow!("the Windows Update service is turned off on this PC"),
+            0x8024_402C | 0x8007_2EE7 | 0x8007_2EFD | 0x8024_4022 => anyhow::anyhow!("Windows Update can't be reached (no internet?)"),
+            c => anyhow::anyhow!("Windows Update search failed: {} (0x{c:08X})", e.message().trim()),
+        })?;
+        Ok(r.Updates()?)
+    }
+}
+
+/// `gpu_checked`: graphics makers already asked directly; Windows Update's copy of their display
+/// driver is older and installing it would undo the newer one.
+fn windows_update(scope: Scope, gpu_checked: &[&str]) -> Result<Vec<Item>> {
+    let s = session()?;
+    let mut lists = vec![search(&s, "IsInstalled=0 and IsHidden=0 and Type='Driver'", true)?];
+    if scope == Scope::All {
+        lists.push(search(&s, "IsInstalled=0 and IsHidden=0 and Type='Software'", false)?);
+    }
+    let mut out: Vec<Item> = Vec::new();
+    unsafe {
+        for ups in lists {
+            for i in 0..ups.Count()? {
+                let u = ups.get_Item(i)?;
+                let id = u.Identity()?.UpdateID()?.to_string();
+                let title = u.Title()?.to_string();
+                let drv = if u.Type()? == utDriver { u.cast::<IWindowsDriverUpdate>().ok() } else { None };
+                let text = |r: windows::core::Result<BSTR>| r.map(|b| b.to_string()).unwrap_or_default();
+                let class = drv.as_ref().map(|d| text(d.DriverClass())).unwrap_or_default();
+                let provider = drv.as_ref().map(|d| text(d.DriverProvider())).unwrap_or_default();
+                if replaced_by_maker(&class, &provider, &title, gpu_checked) {
+                    debug!("updates: skipping '{title}' (checked with the maker)");
+                    continue;
+                }
+                let kind = match (u.Type()? == utDriver, class.eq_ignore_ascii_case("firmware")) {
+                    (true, true) => "firmware",
+                    (true, false) => "driver",
+                    _ => "windows",
+                };
+                if !out.iter().any(|o| o.id == id) {
+                    out.push(Item { kind: kind.into(), name: title, from: String::new(), to: String::new(), source: "windows-update".into(), id });
+                }
+            }
         }
     }
     Ok(out)
+}
+
+fn replaced_by_maker(class: &str, provider: &str, title: &str, gpu_checked: &[&str]) -> bool {
+    let text = format!("{provider} {title}").to_lowercase();
+    let display = class.to_lowercase().contains("display") || class.to_lowercase().contains("video") || title.to_lowercase().contains("display");
+    display && gpu_checked.iter().any(|v| if *v == "amd" { text.contains("advanced micro devices") || text.contains("amd ") } else { text.contains(v) })
 }
 
 use windows::core::Interface;
@@ -82,8 +112,13 @@ pub fn parse_winget(text: &str) -> Vec<(String, String, String, String)> {
     v
 }
 
+/// winget.exe; its folder isn't on PATH in SSH sessions.
+fn winget_exe() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join(r"Microsoft\WindowsApps\winget.exe")).filter(|p| p.symlink_metadata().is_ok()).unwrap_or_else(|| "winget".into())
+}
+
 fn winget() -> Vec<Item> {
-    let Ok(o) = Command::new("winget").args(["upgrade", "--accept-source-agreements", "--disable-interactivity"]).stdin(Stdio::null()).stderr(Stdio::null()).output() else { return vec![] };
+    let Ok(o) = Command::new(winget_exe()).args(["upgrade", "--accept-source-agreements", "--disable-interactivity"]).stdin(Stdio::null()).stderr(Stdio::null()).output() else { return vec![] };
     parse_winget(&String::from_utf8_lossy(&o.stdout))
         .into_iter()
         .map(|(name, id, from, to)| Item { kind: "app".into(), name, from, to, source: "winget".into(), id })
@@ -123,9 +158,14 @@ fn ncmd_self() -> Option<Item> {
 
 pub fn gather(scope: Scope) -> Result<(Vec<Item>, Vec<String>)> {
     let mut notes = Vec::new();
-    // the makers' newest GPU / chipset drivers first, then Windows Update
-    let mut items = super::vendor::gather(&mut notes);
-    items.extend(windows_update(scope)?);
+    // the makers' newest drivers first, then Windows Update for everything else; one source being
+    // down doesn't hide the others
+    let found = super::vendor::gather(&mut notes);
+    let mut items = found.items;
+    match windows_update(scope, &found.gpu_checked) {
+        Ok(v) => items.extend(v),
+        Err(e) => notes.push(format!("{e:#}")),
+    }
     if scope == Scope::All {
         items.extend(winget());
         items.extend(scoop());
@@ -139,8 +179,7 @@ pub fn gather(scope: Scope) -> Result<(Vec<Item>, Vec<String>)> {
 pub fn install_ids_here(ids: &[String]) -> Result<String> {
     unsafe {
         let s = session()?;
-        let res = s.CreateUpdateSearcher()?.Search(&BSTR::from("IsInstalled=0 and IsHidden=0")).context("search Windows Update")?;
-        let ups = res.Updates()?;
+        let ups = search(&s, "IsInstalled=0 and IsHidden=0", true)?;
         let coll: IUpdateCollection = CoCreateInstance(&UpdateCollection, None, CLSCTX_ALL)?;
         let mut need_dl = false;
         for i in 0..ups.Count()? {
@@ -194,7 +233,7 @@ fn windows_update_install(ids: &[&str]) -> Result<String> {
 pub fn install(items: &[Item]) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let of = |src: &str| items.iter().filter(|i| i.source == src).map(|i| i.id.as_str()).collect::<Vec<_>>();
-    for i in items.iter().filter(|i| super::vendor::installer_spec(&i.source).is_some()) {
+    for i in items.iter().filter(|i| super::vendor::handles(&i.source)) {
         match super::vendor::install(i) {
             Ok(m) => out.push(format!("✓ {}: {m}", i.name)),
             Err(e) => out.push(format!("✗ {}: {e:#}", i.name)),
@@ -208,7 +247,7 @@ pub fn install(items: &[Item]) -> Result<Vec<String>> {
         }
     }
     for id in of("winget") {
-        let st = Command::new("winget").args(["upgrade", "--id", id, "--exact", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"]).status();
+        let st = Command::new(winget_exe()).args(["upgrade", "--id", id, "--exact", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"]).status();
         out.push(if st.is_ok_and(|s| s.success()) { format!("✓ {id}") } else { format!("✗ {id}: winget failed") });
     }
     if let Some(s) = scoop_cmd() {
@@ -228,7 +267,16 @@ pub fn install(items: &[Item]) -> Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_winget;
+    use super::{parse_winget, replaced_by_maker};
+
+    #[test]
+    fn maker_wins_over_windows_update() {
+        let t = "NVIDIA - Display - 32.0.15.6094";
+        assert!(replaced_by_maker("Video", "NVIDIA", t, &["nvidia"]));
+        assert!(!replaced_by_maker("Video", "NVIDIA", t, &["amd"]) && !replaced_by_maker("Video", "NVIDIA", t, &[]));
+        assert!(!replaced_by_maker("Media", "NVIDIA", "NVIDIA - Media - 1.4.6.6", &["nvidia"]));
+        assert!(replaced_by_maker("Display", "Advanced Micro Devices, Inc.", "Advanced Micro Devices, Inc. - Display - 32.0.1", &["amd"]));
+    }
 
     #[test]
     fn winget_table() {

@@ -807,10 +807,22 @@ pub fn web_text(url: &str, referer: Option<&str>) -> Result<String> {
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
+/// Does this download exist? (asks for the headers only)
+pub fn web_exists(url: &str, referer: Option<&str>) -> bool {
+    let mut c = std::process::Command::new(curl());
+    c.args(["-fsI", "--max-time", "30", "-A", BROWSER_UA]);
+    if let Some(r) = referer {
+        c.args(["-e", r]);
+    }
+    // no redirects: AMD answers a missing file with one
+    c.arg(url).output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).lines().next().is_some_and(|l| l.contains(" 200")))
+}
+
 /// Download a (big) file with a progress bar on the terminal.
 pub fn web_download(url: &str, referer: Option<&str>, to: &Path) -> Result<()> {
     let mut c = std::process::Command::new(curl());
-    c.args(["-fL", "--retry", "3", "-A", BROWSER_UA]);
+    // a stalled connection is retried instead of hanging forever
+    c.args(["-fL", "--retry", "3", "--connect-timeout", "30", "--speed-limit", "1000", "--speed-time", "60", "-A", BROWSER_UA]);
     c.arg(if std::io::stderr().is_terminal() { "-#" } else { "-sS" });
     if let Some(r) = referer {
         c.args(["-e", r]);
@@ -867,9 +879,21 @@ pub fn latest(asset: &str) -> Result<Release> {
     Ok(Release { version: tag.trim_start_matches('v').to_string(), asset_url: url(asset)?, sha_url: url(&format!("{asset}.sha256"))? })
 }
 
-/// "0.10.2" > "0.9.9"
+/// "0.10.2" > "0.9.9"; "1.0.2-hf" is a hotfix after 1.0.2, "1.1.0-rc1" comes before 1.1.0.
 pub fn newer(a: &str, b: &str) -> bool {
-    let p = |s: &str| s.split('.').map(|x| x.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    let p = |s: &str| {
+        let s = s.trim().trim_start_matches('v');
+        let end = s.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(s.len());
+        let mut n: Vec<u64> = s[..end].split('.').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap_or(0)).collect();
+        n.resize(n.len().max(4), 0);
+        let tag = s[end..].trim_start_matches(['-', '.', '+']).to_lowercase();
+        let rank = match tag.as_str() {
+            "" => 1,
+            t if ["rc", "beta", "alpha", "pre", "dev"].iter().any(|p| t.starts_with(p)) => 0,
+            _ => 2,
+        };
+        (n, rank, tag)
+    };
     p(a) > p(b)
 }
 
@@ -890,6 +914,14 @@ pub fn download_verified(r: &Release, dir: &Path, file_name: &str) -> Result<Pat
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn versions() {
+        use super::newer;
+        assert!(newer("0.10.2", "0.9.9") && newer("1.0.3", "1.0.2-hf") && newer("1.0.2-hf", "1.0.2") && newer("1.0.2-hf", "1.0.1"));
+        assert!(newer("1.1.0", "1.1.0-rc1") && newer("v1.0.5", "1.0.4"));
+        assert!(!newer("1.0.2", "1.0.2-hf") && !newer("1.0.4", "1.0.4") && !newer("1.0", "1.0.0"));
+    }
+
     /// Network test (run with --ignored): a file whose checksum doesn't match is refused and deleted.
     #[test]
     #[ignore]
