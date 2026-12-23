@@ -15,7 +15,7 @@
     },
     "bin": "ncmd.exe",
     "post_install": "& \"$dir\\ncmd.exe\" install --agent-only | Out-Null",
-    "pre_uninstall": "& \"$dir\\ncmd.exe\" uninstall --agent-only | Out-Null",
+    "pre_uninstall": "if ($cmd -ne 'update') { & \"$dir\\ncmd.exe\" uninstall --agent-only | Out-Null }",
     "notes": [
         "Type 'ncmd' for an overview, 'ncmd help <topic>' for details.",
         "Over SSH, Windows only reads the system PATH: install with 'scoop install -g ncmd' (as admin) to use ncmd there."

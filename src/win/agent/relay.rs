@@ -105,6 +105,20 @@ pub(crate) fn user_sid(pid: Option<u32>) -> Result<String> {
 /// replace. If we aren't that copy yet: refresh the copy, start it, and return true (caller exits).
 fn relaunch_from_private_copy() -> Result<bool> {
     let me = std::env::current_exe()?;
+    // A copy of this version in Program Files (for all users, or the service's)? Then run that one:
+    // updates can replace it while it runs, only admins can change it, and no program has to start
+    // from AppData.
+    let shared = super::service::admin_copies();
+    if shared.iter().any(|p| p.is_file() && me.canonicalize().ok() == p.canonicalize().ok()) {
+        return Ok(false);
+    }
+    let mine = std::fs::read(&me).ok();
+    if let Some(p) = shared.iter().find(|p| p.is_file() && mine.is_some() && std::fs::read(p).ok() == mine) {
+        debug!("agent: running from {}", p.display());
+        spawn_detached(p)?;
+        crate::install::remove_agent_copy();
+        return Ok(true);
+    }
     let dir = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .context("%LOCALAPPDATA% not set")?
@@ -274,6 +288,21 @@ fn candidate_sessions() -> Vec<u32> {
 static LAST_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Pid of the agent that answers right now (None if none).
+/// The program file of the running agent.
+pub fn running_exe() -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    let pid = agent_pid()?;
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut n = buf.len() as u32;
+        let r = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut n);
+        let _ = windows::Win32::Foundation::CloseHandle(p);
+        r.ok()?;
+        Some(String::from_utf16_lossy(&buf[..n as usize]).into())
+    }
+}
+
 fn agent_pid() -> Option<u32> {
     connect().ok().map(|_| LAST_PID.load(std::sync::atomic::Ordering::Relaxed))
 }

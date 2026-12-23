@@ -187,6 +187,12 @@ fn firewall(on: bool) -> Result<()> {
         netsh(&["advfirewall", "firewall", "delete", "rule", &format!("name={r}")]);
     }
     if on {
+        // Windows adds a block rule for a program when its "allow access?" question isn't answered
+        // with yes, and a block beats our allow. Turning remote control on is that yes.
+        let agent = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("ncmd").join("agent").join("ncmd.exe"));
+        for p in agent.into_iter().chain(crate::agent::service::admin_copies()) {
+            netsh(&["advfirewall", "firewall", "delete", "rule", "name=all", "dir=in", &format!("program={}", p.display())]);
+        }
         let tcp = proto::TCP_PORT.to_string();
         let udp = proto::UDP_PORT.to_string();
         let ok = netsh(&["advfirewall", "firewall", "add", "rule", &format!("name={RULE_TCP}"), "dir=in", "action=allow", "protocol=TCP", &format!("localport={tcp}"), "remoteip=localsubnet", "profile=any"])

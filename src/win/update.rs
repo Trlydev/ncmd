@@ -22,9 +22,9 @@ pub fn newest_exe() -> Result<std::path::PathBuf> {
 }
 
 /// Restart the agent if it still runs another version than `new` (the installers normally did it).
-pub fn refresh_agent(new: &std::path::Path) {
-    let Some(copy) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("ncmd").join("agent").join("ncmd.exe")) else { return };
-    let (Ok(a), Ok(b)) = (std::fs::read(&copy), std::fs::read(new)) else { return };
+/// `running`: the agent's program as it was before any copy was replaced.
+pub fn refresh_agent(new: &std::path::Path, running: Option<Vec<u8>>) {
+    let (Some(a), Ok(b)) = (running, std::fs::read(new)) else { return };
     if a == b || crate::common::updates::self_updated() {
         return;
     }

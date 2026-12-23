@@ -198,17 +198,10 @@ pub fn allow_admin() -> bool {
     crate::reg::get(PREFS, "AllowAdmin").ok().and_then(|v| v.data.as_u64()) == Some(1)
 }
 
-/// `ncmd agent service on [--allow-admin]`
-pub fn enable(allow_admin_cmds: bool) -> Result<String> {
-    if !crate::util::is_elevated() {
-        bail!("setting up the ncmd service needs an elevated terminal (or SSH as an admin)");
-    }
+/// Copy this exe to the service's place (the service must be stopped).
+fn put_service_exe() -> Result<()> {
     let dir = service_dir();
     let exe = dir.join("ncmd.exe");
-    // stop a running one so its exe can be replaced
-    if let Some(s) = open(SERVICE_STOP | SERVICE_QUERY_STATUS) {
-        stop_and_wait(&s);
-    }
     std::fs::create_dir_all(&dir)?;
     // leftovers from earlier updates
     if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -224,6 +217,32 @@ pub fn enable(allow_admin_cmds: bool) -> Result<String> {
         }
         std::fs::copy(&me, &exe).with_context(|| format!("copy to {}", exe.display()))?;
     }
+    Ok(())
+}
+
+fn start_and_wait(s: &Sc) -> Result<()> {
+    unsafe { StartServiceW(s.0, None) }.context("start the service")?;
+    for _ in 0..50 {
+        if connect().is_ok() {
+            break;
+        }
+        crate::util::sleep_ms(100);
+    }
+    Ok(())
+}
+
+/// `ncmd agent service on [--allow-admin]`
+pub fn enable(allow_admin_cmds: bool) -> Result<String> {
+    if !crate::util::is_elevated() {
+        bail!("setting up the ncmd service needs an elevated terminal (or SSH as an admin)");
+    }
+    let dir = service_dir();
+    let exe = dir.join("ncmd.exe");
+    // stop a running one so its exe can be replaced
+    if let Some(s) = open(SERVICE_STOP | SERVICE_QUERY_STATUS) {
+        stop_and_wait(&s);
+    }
+    put_service_exe()?;
     let cmd = format!("\"{}\" agent service-run", exe.display());
     let m = manager(SC_MANAGER_ALL_ACCESS)?;
     let svc = unsafe {
@@ -261,13 +280,7 @@ pub fn enable(allow_admin_cmds: bool) -> Result<String> {
     let owner = format!("{}\\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default());
     crate::reg::set(PREFS, "Owner", std::slice::from_ref(&owner), crate::cli::types::RegType::Sz)?;
     crate::reg::set(PREFS, "OwnerRemoteConfig", &[crate::common::remote::config_path()?.display().to_string()], crate::cli::types::RegType::Sz)?;
-    unsafe { StartServiceW(svc.0, None) }.context("start the service")?;
-    for _ in 0..50 {
-        if connect().is_ok() {
-            break;
-        }
-        crate::util::sleep_ms(100);
-    }
+    start_and_wait(&svc)?;
     Ok(format!(
         "ncmd service running ({})\n  ncmd unlock works now; while nobody is signed in, other PCs can still sign in ({owner}) and use power commands{}",
         exe.display(),
@@ -278,6 +291,11 @@ pub fn enable(allow_admin_cmds: bool) -> Result<String> {
 /// `ncmd` for all users in Program Files; it can sit next to a Scoop install and come first on PATH.
 fn system_copy() -> PathBuf {
     service_dir().parent().map(|d| d.join("ncmd.exe")).unwrap_or_default()
+}
+
+/// Every place in Program Files ncmd may be in; only administrators can change these.
+pub fn admin_copies() -> [PathBuf; 2] {
+    [system_copy(), service_dir().join("ncmd.exe")]
 }
 
 fn version_of(exe: &Path) -> Option<String> {
@@ -344,7 +362,12 @@ pub fn refresh_here() -> Result<()> {
     let me = std::env::current_exe()?;
     for what in stale_copies(&me) {
         if what == "service" {
-            enable(allow_admin())?;
+            // only the file changes: the service's registration and settings stay untouched
+            let svc = open(SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS).context("open the ncmd service")?;
+            stop_and_wait(&svc);
+            let put = put_service_exe();
+            start_and_wait(&svc)?; // also after a failed copy: better the old version than none
+            put?;
             continue;
         }
         let dst = system_copy();

@@ -115,11 +115,17 @@ pub fn discover(timeout: Duration) -> Result<Vec<(proto::Announce, IpAddr)>> {
         UdpSocket::bind(("0.0.0.0", proto::UDP_PORT)).or_else(|_| UdpSocket::bind(("0.0.0.0", 0)))?
     };
     sock.set_broadcast(true)?;
-    for b in broadcast_targets() {
-        let _ = sock.send_to(proto::DISCOVER, (b, proto::UDP_PORT));
-    }
-    // our own PC answers on loopback, not on the broadcast
-    let _ = sock.send_to(proto::DISCOVER, (Ipv4Addr::LOCALHOST, proto::UDP_PORT));
+    let targets = broadcast_targets();
+    let ask = || {
+        for b in &targets {
+            let _ = sock.send_to(proto::DISCOVER, (*b, proto::UDP_PORT));
+        }
+        // our own PC answers on loopback, not on the broadcast
+        let _ = sock.send_to(proto::DISCOVER, (Ipv4Addr::LOCALHOST, proto::UDP_PORT));
+    };
+    // single packets get lost (1 in 8 on a busy PC): ask a few times, answers are deduplicated
+    ask();
+    let mut asked = Instant::now();
     let deadline = Instant::now() + timeout;
     let mut found: Vec<(proto::Announce, IpAddr)> = Vec::new();
     let mut buf = [0u8; 4096];
@@ -128,7 +134,11 @@ pub fn discover(timeout: Duration) -> Result<Vec<(proto::Announce, IpAddr)>> {
         if left.is_zero() {
             break;
         }
-        sock.set_read_timeout(Some(left))?;
+        if asked.elapsed() >= Duration::from_millis(300) {
+            ask();
+            asked = Instant::now();
+        }
+        sock.set_read_timeout(Some(left.min(Duration::from_millis(100))))?;
         match sock.recv_from(&mut buf) {
             Ok((n, from)) => {
                 if let Ok(a) = serde_json::from_slice::<proto::Announce>(&buf[..n])
@@ -146,7 +156,7 @@ pub fn discover(timeout: Duration) -> Result<Vec<(proto::Announce, IpAddr)>> {
             }
             // Windows reports an ICMP "port unreachable" (e.g. our loopback probe when this PC
             // isn't listening) as a reset on the next read: not the end of the replies
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
             Err(_) => break,
         }
     }

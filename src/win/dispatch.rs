@@ -153,8 +153,9 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
                 // also when ncmd itself was up to date: an earlier update may have left these behind
                 if !check && r == 0 {
                     let new = update::newest_exe()?;
+                    let running = agent::running_exe().and_then(|p| std::fs::read(p).ok());
                     agent::service::refresh(&new);
-                    update::refresh_agent(&new);
+                    update::refresh_agent(&new, running);
                 }
                 Ok(r)
             });

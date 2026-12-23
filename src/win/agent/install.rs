@@ -255,7 +255,9 @@ pub fn set_autostart(on: bool) -> Result<()> {
 fn setup_agent(system: bool, exe: &Path) -> Result<()> {
     let root = if system { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
     let run = open_key(root, RUN_KEY, true)?;
-    let r = set_str(run, RUN_VALUE, &agent_command(exe), REG_SZ);
+    // an update usually changes nothing here; don't rewrite it then
+    let want = agent_command(exe);
+    let r = if get_str(run, RUN_VALUE).is_some_and(|(have, _)| have == want) { Ok(()) } else { set_str(run, RUN_VALUE, &want, REG_SZ) };
     unsafe {
         let _ = RegCloseKey(run);
     }
@@ -278,7 +280,7 @@ fn setup_agent(system: bool, exe: &Path) -> Result<()> {
 }
 
 /// The agent's private copy (%LOCALAPPDATA%\ncmd\agent); best effort.
-fn remove_agent_copy() {
+pub fn remove_agent_copy() {
     if let Some(d) = std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("ncmd").join("agent")) {
         let _ = remove_dir(&d);
     }
