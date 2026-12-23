@@ -253,7 +253,7 @@ fn read_secret(prompt: &str) -> Result<String> {
 /// Apply changed settings: the agent restarts so its listeners pick them up.
 pub fn reload_agent() -> String {
     #[cfg(windows)]
-    let exe = crate::install::stable_path(&crate::install::installed_exe().map_or_else(|| std::env::current_exe().unwrap_or_default(), |p| p));
+    let exe = crate::install::stable_path(&crate::win::update::newest_exe().unwrap_or_default());
     #[cfg(unix)]
     let exe = crate::agent::agent_exe();
     if crate::agent::restart_from(&exe) {
@@ -484,6 +484,14 @@ pub fn start_listeners_until(stop: Arc<AtomicBool>, gate: Option<Arc<Gate>>) -> 
             match l.accept() {
                 Ok((s, _)) => {
                     let _ = s.set_nonblocking(false);
+                    // Windows hands accepted sockets down to every process we start. A restarted
+                    // agent then kept this connection open, and the other PC waited forever.
+                    #[cfg(windows)]
+                    unsafe {
+                        use std::os::windows::io::AsRawSocket;
+                        use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation};
+                        let _ = SetHandleInformation(HANDLE(s.as_raw_socket() as *mut _), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
+                    }
                     let (me, gate) = (me2.clone(), gate.clone());
                     std::thread::spawn(move || {
                         let ip = s.peer_addr().map(|a| a.ip()).unwrap_or(IpAddr::from([0, 0, 0, 0]));

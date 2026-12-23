@@ -239,7 +239,7 @@ pub fn set_autostart(on: bool) -> Result<()> {
             })
         });
         if !exists {
-            let exe = installed_exe().map_or_else(std::env::current_exe, Ok)?;
+            let exe = crate::win::update::newest_exe()?;
             let run = open_key(HKEY_CURRENT_USER, RUN_KEY, true)?;
             let r = set_str(run, RUN_VALUE, &agent_command(&stable_path(&exe)), REG_SZ);
             unsafe {

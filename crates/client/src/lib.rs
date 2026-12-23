@@ -712,13 +712,59 @@ pub fn pc_versions() -> Vec<(String, Option<String>)> {
     handles.into_iter().filter_map(|t| t.join().ok()).collect()
 }
 
+/// `ncmd update` on one PC. Agents up to 1.0.6 on Windows can leave the connection hanging when they
+/// restart on the new version, so stop waiting once the new version answers.
+fn update_pc(h: &Host, newest: Option<&str>) -> Result<(i32, Vec<u8>, Vec<u8>)> {
+    let before = pc_versions().into_iter().find(|(n, _)| *n == h.name).and_then(|x| x.1);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let id = h.id.clone();
+    std::thread::spawn(move || tx.send(collect(&id, vec!["update".into()], None)));
+    let t = std::time::Instant::now();
+    let mut seen = 0;
+    loop {
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(r) => return r,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => bail!("the connection closed"),
+            Err(_) => {}
+        }
+        let now = pc_versions().into_iter().find(|(n, _)| *n == h.name).and_then(|x| x.1);
+        if now.is_some() && now != before && now.as_deref() == newest {
+            seen += 1;
+        }
+        // a few rounds more: it may still be finishing its other copies
+        if seen >= 4 || t.elapsed() > Duration::from_secs(600) {
+            bail!("the connection closed");
+        }
+    }
+}
+
 /// `ncmd update --everywhere`: every PC you're logged in to first (so this one never loses them),
 /// then the caller updates itself. Returns lines to print.
 pub fn update_pcs() -> Vec<String> {
     let mut out = Vec::new();
+    let newest = latest(release_asset()).ok().map(|r| r.version);
+    // what its agent really runs; it may be restarting right now
+    let running = |name: &str| {
+        let mut v = None;
+        for _ in 0..8 {
+            v = pc_versions().into_iter().find(|(n, _)| n == name).and_then(|x| x.1);
+            if v.as_ref().is_some_and(|v| newest.as_ref().is_none_or(|n| !newer(n, v))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        v
+    };
     for h in load().hosts {
-        match collect(&h.id, vec!["update".into()], None) {
-            Ok((0, o, _)) => out.push(format!("✓ {}: {}", h.name, String::from_utf8_lossy(&o).lines().last().unwrap_or("done").trim())),
+        match update_pc(&h, newest.as_deref()) {
+            // "done" isn't proof: ask which version answers now
+            Ok((0, o, _)) => out.push(match (running(&h.name), &newest) {
+                (Some(v), Some(n)) if newer(n, &v) => {
+                    format!("✗ {}: still on ncmd {v} ({n} is out). It said: {}", h.name, String::from_utf8_lossy(&o).lines().last().unwrap_or("nothing").trim())
+                }
+                (Some(v), _) => format!("✓ {}: ncmd {v}", h.name),
+                (None, _) => format!("? {}: updated, but it doesn't answer yet", h.name),
+            }),
             Ok((_, o, e)) => {
                 let msg = String::from_utf8_lossy(&e).trim().trim_start_matches("ncmd: ").to_string();
                 out.push(format!("✗ {}: {}", h.name, if msg.is_empty() { String::from_utf8_lossy(&o).trim().to_string() } else { msg }));
@@ -726,8 +772,8 @@ pub fn update_pcs() -> Vec<String> {
             // its agent restarted on the new version before answering: ask its version again
             Err(e) if format!("{e:#}").contains("closed") => {
                 std::thread::sleep(Duration::from_secs(4));
-                let v = pc_versions().into_iter().find(|(n, _)| *n == h.name).and_then(|x| x.1);
-                out.push(match v {
+                out.push(match running(&h.name) {
+                    Some(v) if newest.as_ref().is_some_and(|n| newer(n, &v)) => format!("✗ {}: the connection dropped during the update and it's still on ncmd {v}", h.name),
                     Some(v) => format!("✓ {}: now ncmd {v}", h.name),
                     None => format!("? {}: the connection dropped during the update and it doesn't answer yet", h.name),
                 });

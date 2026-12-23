@@ -111,8 +111,9 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
     }
     match cmd {
         Cmd::Install { system, user, no_agent, agent_only } => {
+            // the service first: restarting the agent can cut the connection this runs through
+            agent::service::refresh(&std::env::current_exe()?);
             install::install(system || (!user && util::is_elevated()), no_agent, agent_only)?;
-            agent::service::refresh();
         }
         Cmd::Uninstall { agent_only: true, .. } => install::uninstall_agent()?,
         Cmd::Uninstall { agent_only: false, .. } => {
@@ -149,8 +150,11 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
         Cmd::Update { what: None, check, force, everywhere, .. } => {
             return crate::common::updates::update_self(check, everywhere, || {
                 let r = update::run(check, force)?;
-                if crate::common::updates::self_updated() {
-                    agent::service::refresh();
+                // also when ncmd itself was up to date: an earlier update may have left these behind
+                if !check && r == 0 {
+                    let new = update::newest_exe()?;
+                    agent::service::refresh(&new);
+                    update::refresh_agent(&new);
                 }
                 Ok(r)
             });
@@ -210,7 +214,7 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
             AgentCmd::Stop => agent::stop()?,
             AgentCmd::Restart { delay } => {
                 util::sleep_ms(delay * 1000);
-                let exe = install::stable_path(&install::installed_exe().unwrap_or(std::env::current_exe()?));
+                let exe = update::newest_exe()?;
                 if agent::restart_from(&exe) {
                     println!("agent restarted");
                 } else {
@@ -225,6 +229,10 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
                     println!("{}", agent::service::disable()?)
                 }
             }
+            AgentCmd::Refresh => {
+                util::sleep_ms(500); // let the service finish answering before it's stopped
+                agent::service::refresh_here()?
+            }
             AgentCmd::ServiceRun => agent::service::run()?,
             AgentCmd::UnlockHelper => agent::service::unlock_helper()?,
             AgentCmd::Start => {
@@ -232,7 +240,7 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
                     println!("{st}");
                     return Ok(0);
                 }
-                let exe = install::installed_exe().unwrap_or(std::env::current_exe()?);
+                let exe = update::newest_exe()?;
                 if agent::has_desktop() {
                     agent::spawn_detached(&exe)?;
                     println!("agent started ({})", exe.display());

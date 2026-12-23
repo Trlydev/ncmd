@@ -275,19 +275,92 @@ pub fn enable(allow_admin_cmds: bool) -> Result<String> {
     ))
 }
 
-/// After `ncmd install` / `update`: give an installed service the new version (elevated only).
-pub fn refresh() {
-    if state().is_none() {
+/// `ncmd` for all users in Program Files; it can sit next to a Scoop install and come first on PATH.
+fn system_copy() -> PathBuf {
+    service_dir().parent().map(|d| d.join("ncmd.exe")).unwrap_or_default()
+}
+
+fn version_of(exe: &Path) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let o = std::process::Command::new(exe).arg("--version").creation_flags(0x0800_0000).output().ok()?;
+    String::from_utf8_lossy(&o.stdout).split_whitespace().last().map(str::to_string)
+}
+
+/// The admin-owned copies (the service's and the one for all users) that aren't `new` yet.
+fn stale_copies(new: &Path) -> Vec<&'static str> {
+    let Ok(want) = std::fs::read(new) else { return vec![] };
+    let stale = |p: PathBuf| p.is_file() && std::fs::read(&p).map_or(true, |b| b != want);
+    let mut v = Vec::new();
+    if state().is_some() && stale(service_dir().join("ncmd.exe")) {
+        v.push("service");
+    }
+    // never replaced by an older one
+    if stale(system_copy()) && !version_of(&system_copy()).zip(version_of(new)).is_some_and(|(have, new)| ncmd_client::newer(&have, &new)) {
+        v.push("Program Files copy");
+    }
+    v
+}
+
+/// After `ncmd install` / `update`: bring the service and the all-users copy to `new`. From a
+/// normal terminal the running service does it, if `ncmd admin` is allowed.
+pub fn refresh(new: &Path) {
+    let stale = stale_copies(new);
+    if stale.is_empty() {
         return;
     }
-    if !crate::util::is_elevated() {
-        println!("service     still the previous version — run `ncmd agent service on` elevated to update it");
+    let what = stale.join(" and ");
+    let is_me = std::env::current_exe().is_ok_and(|m| m.canonicalize().ok() == new.canonicalize().ok());
+    let r = if crate::util::is_elevated() {
+        if is_me {
+            refresh_here()
+        } else {
+            std::process::Command::new(new).args(["agent", "refresh"]).status().map(drop).map_err(Into::into)
+        }
+    } else if state() == Some(SERVICE_RUNNING) && allow_admin() {
+        // not waited for: it restarts the very service that starts it
+        let args = ["exec", "--show", "hidden", &new.display().to_string(), "agent", "refresh"].map(String::from).to_vec();
+        admin(args).map(drop)
+    } else {
+        println!("{what}: still the previous version — run `ncmd update` once from an elevated terminal");
         return;
+    };
+    let mut left = stale_copies(new);
+    for _ in 0..40 {
+        if r.is_err() || (left.is_empty() && (state().is_none() || state() == Some(SERVICE_RUNNING))) {
+            break;
+        }
+        crate::util::sleep_ms(500);
+        left = stale_copies(new);
     }
-    match enable(allow_admin()) {
-        Ok(_) => println!("service     updated"),
-        Err(e) => println!("service     not updated: {e:#}"),
+    match r {
+        Ok(()) if left.is_empty() => println!("{what}: updated"),
+        Ok(()) => println!("{}: not updated — run `ncmd update` from an elevated terminal", left.join(" and ")),
+        Err(e) => println!("{what}: not updated: {e:#}"),
     }
+}
+
+/// `ncmd agent refresh` (elevated, internal): this exe becomes the all-users copy and the service.
+pub fn refresh_here() -> Result<()> {
+    let me = std::env::current_exe()?;
+    for what in stale_copies(&me) {
+        if what == "service" {
+            enable(allow_admin())?;
+            continue;
+        }
+        let dst = system_copy();
+        // it may be running: a running exe can be renamed, not overwritten
+        let old = dst.with_file_name("ncmd.old.exe");
+        if std::fs::remove_file(&old).is_err() && old.exists() {
+            let _ = std::fs::rename(&old, dst.with_file_name(format!("ncmd.old-{}.exe", std::process::id())));
+        }
+        std::fs::rename(&dst, &old).with_context(|| format!("replace {}", dst.display()))?;
+        if let Err(e) = std::fs::copy(&me, &dst) {
+            let _ = std::fs::rename(&old, &dst);
+            return Err(e).with_context(|| format!("write {}", dst.display()));
+        }
+        let _ = std::fs::remove_file(&old);
+    }
+    Ok(())
 }
 
 pub fn disable() -> Result<String> {

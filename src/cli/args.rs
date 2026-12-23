@@ -492,6 +492,9 @@ pub enum AgentCmd {
         #[arg(long)]
         allow_admin: bool,
     },
+    /// (internal) after an update: bring the service and the all-users copy to this version (elevated)
+    #[command(hide = true)]
+    Refresh,
     /// (internal) the service process, started by Windows
     #[command(hide = true)]
     ServiceRun,

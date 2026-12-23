@@ -194,6 +194,8 @@ pub fn restart_agent_after_update() {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
+            // or it holds our output open and the answer only arrives when the agent goes down
+            crate::util::stdio_not_inheritable();
             c.creation_flags(0x0800_0000 | 0x0000_0008); // no window, detached
         }
         let _ = c.spawn();
@@ -209,13 +211,15 @@ pub fn restart_agent_after_update() {
 /// `ncmd update` (ncmd itself), shared by both OSes: with --everywhere the other PCs go first;
 /// afterwards, say which PCs still run an older ncmd.
 pub fn update_self(check: bool, everywhere: bool, me: impl FnOnce() -> Result<i32>) -> Result<i32> {
+    let mut failed = false;
     if everywhere && !check {
         println!("updating your other PCs first…");
         for l in ncmd_client::update_pcs() {
             println!("  {l}");
+            failed |= l.starts_with('✗');
         }
     }
-    let r = me()?;
+    let r = me()?.max(failed as i32);
     if !everywhere {
         let newest = ncmd_client::latest(ncmd_client::release_asset()).map(|r| r.version).unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string());
         let behind: Vec<String> = ncmd_client::pc_versions()

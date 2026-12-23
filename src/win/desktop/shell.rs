@@ -148,7 +148,7 @@ pub fn shortcut(s: &Shortcut) -> Result<PathBuf> {
 
 /// Target + arguments for a shortcut that runs an ncmd command without flashing a console.
 pub fn ncmd_command_target(cmd: &str) -> Result<(String, String)> {
-    let exe = crate::install::installed_exe().map_or_else(std::env::current_exe, Ok)?;
+    let exe = crate::win::update::newest_exe()?;
     let exe = crate::install::stable_path(&exe);
     let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     Ok((format!(r"{sysroot}\System32\conhost.exe"), format!(r#"--headless "{}" {cmd}"#, exe.display())))

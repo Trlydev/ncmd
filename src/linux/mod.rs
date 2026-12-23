@@ -773,7 +773,7 @@ pub fn dispatch(cmd: Cmd, json: bool, args: &[String]) -> Result<i32> {
                     println!("agent restarted");
                 }
             }
-            AgentCmd::Service { .. } | AgentCmd::ServiceRun | AgentCmd::UnlockHelper => {
+            AgentCmd::Service { .. } | AgentCmd::Refresh | AgentCmd::ServiceRun | AgentCmd::UnlockHelper => {
                 bail!("Linux doesn't need the ncmd service: `ncmd unlock` works without it (for admin rights use sudo)")
             }
             AgentCmd::Start => match agent::status() {
